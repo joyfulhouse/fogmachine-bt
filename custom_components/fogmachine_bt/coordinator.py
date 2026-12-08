@@ -17,6 +17,8 @@ from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
+    ADVERT_SETTLE_SECONDS,
+    CONNECT_TIMEOUT_BACKOFF,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     FAILURES_BEFORE_UNAVAILABLE,
@@ -29,8 +31,21 @@ from .const import (
     MIN_WINDOW_TO_MINUTES,
     MIN_WORK_SECONDS,
 )
-from .fogmachine.client import FogMachineBLEClient, FogMachineError
-from .fogmachine.protocol import MODE_CHARS, FogMachineState, FreqEntry, TimeEntry
+from .fogmachine.client import (
+    FogMachineBLEClient,
+    FogMachineConnectTimeoutError,
+    FogMachineError,
+)
+from .fogmachine.protocol import (
+    MODE_NAME_ADVANCED,
+    MODE_NAME_ALWAYS,
+    MODE_NAME_NIMBLE,
+    MODE_NAMES,
+    FogMachineState,
+    FreqEntry,
+    TimeEntry,
+    is_nimble_schedule,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -90,6 +105,13 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         # Set when a poll found no fresh advertisement; the next fresh
         # advertisement then triggers an immediate poll (see _async_on_advert).
         self._awaiting_advert = False
+        # Set after a connect timeout: the module may now be wedged/silent,
+        # so its next reappearance should trigger a (settled) poll.
+        self._connect_timed_out = False
+        # Start of the current uninterrupted advertising run (monotonic), and
+        # the newest advert seen; see _track_advert / ADVERT_SETTLE_SECONDS.
+        self._advertising_since: float | None = None
+        self._last_advert_at: float | None = None
         # Serialises config writes so a cmd 6/7 partial-delta merge cannot
         # read self.data while another write is in flight (lost update).
         self._config_lock = asyncio.Lock()
@@ -107,9 +129,59 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         info = bluetooth.async_last_service_info(
             self.hass, self.address, connectable=True
         )
-        if info is None or not self._is_fresh(info):
+        if not self._track_advert(info):
             return None
         return info.device
+
+    def _track_advert(self, info: bluetooth.BluetoothServiceInfoBleak | None) -> bool:
+        """Track the current advertising run; return True if ``info`` is fresh.
+
+        A run (re)starts when the device is first seen fresh, or when the gap
+        since the previous advert exceeds the freshness window (it was silent:
+        power cycle, wedge, out of range). If HA ever delivers adverts sparsely
+        this can only restart the run early, i.e. wait an extra settle period;
+        it can never skip one.
+        """
+        if info is None or not self._is_fresh(info):
+            self._advertising_since = None
+            return False
+        if (
+            self._advertising_since is None
+            or self._last_advert_at is None
+            or info.time - self._last_advert_at > FRESH_ADVERTISEMENT_SECONDS
+        ):
+            self._advertising_since = info.time
+        if self._last_advert_at is None or info.time > self._last_advert_at:
+            self._last_advert_at = info.time
+        return True
+
+    def _settle_remaining(self) -> float:
+        """Seconds until the current advertising run has lasted long enough."""
+        if self._advertising_since is None:
+            return 0.0
+        return max(
+            0.0,
+            self._advertising_since + ADVERT_SETTLE_SECONDS - monotonic_time_coarse(),
+        )
+
+    async def _async_settle(self) -> None:
+        """Wait out the rest of the settle period before connecting.
+
+        Never connect on the first advert after the device (re)appears, at
+        HA start included: over an ESPHome proxy that connect timed out at the
+        link layer and left the module silent until power-cycled (issue #7).
+        No-op if the device is not fresh (the caller's reachability check
+        handles that) or has been advertising long enough already.
+        """
+        self._get_device()  # refresh run tracking from the latest advert
+        if (wait := self._settle_remaining()) > 0:
+            _LOGGER.debug(
+                "%s: advertising for <%ss; waiting %.1fs before connecting",
+                self.address,
+                ADVERT_SETTLE_SECONDS,
+                wait,
+            )
+            await asyncio.sleep(wait)
 
     @staticmethod
     def _is_fresh(info: bluetooth.BluetoothServiceInfoBleak) -> bool:
@@ -140,11 +212,21 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
 
         Fires only on the unreachable -> advertising transition, never on every
         advert. Connect *failures* to an advertising device stay on the normal
-        backoff, so a flaky unit isn't hammered.
+        backoff, so a flaky unit isn't hammered. After a connect timeout, the
+        device reappearing (a new advertising run) also triggers a poll. The
+        poll itself waits out ADVERT_SETTLE_SECONDS before connecting.
         """
-        if not self._awaiting_advert or not self._is_fresh(info):
+        if not self._track_advert(info):
+            return
+        if not (self._awaiting_advert or self._connect_timed_out):
+            return
+        if self._connect_timed_out and info.time != self._advertising_since:
+            # After a connect timeout only a *reappearance* (new advertising
+            # run) is a recovery signal; adverts that merely continue the run
+            # that timed out stay on the backoff.
             return
         self._awaiting_advert = False
+        self._connect_timed_out = False
         self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
         _LOGGER.debug("%s: advertising again; polling now", self.address)
         self.config_entry.async_create_background_task(
@@ -155,12 +237,13 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
 
     def _on_success(self) -> None:
         self._failures = 0
+        self._connect_timed_out = False
         self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
 
-    def _on_failure(self) -> None:
+    def _on_failure(self, min_interval: int = 0) -> None:
         self._failures += 1
         backoff = min(DEFAULT_SCAN_INTERVAL * 2**self._failures, MAX_BACKOFF_INTERVAL)
-        self.update_interval = timedelta(seconds=backoff)
+        self.update_interval = timedelta(seconds=max(backoff, min_interval))
 
     async def _async_update_data(self) -> FogMachineState:
         try:
@@ -169,11 +252,21 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
                 raise FogMachineError(
                     f"{self.address} not currently reachable by any Bluetooth proxy"
                 )
+            await self._async_settle()
+            if self._get_device() is None:  # went silent while settling
+                self._awaiting_advert = True
+                raise FogMachineError(
+                    f"{self.address} stopped advertising before connecting"
+                )
             data = await self._client.async_query()
             self._on_success()
             return data
         except (FogMachineError, BleakError) as err:
-            self._on_failure()
+            if isinstance(err, FogMachineConnectTimeoutError):
+                self._connect_timed_out = True
+                self._on_failure(min_interval=CONNECT_TIMEOUT_BACKOFF)
+            else:
+                self._on_failure()
             # Ride out brief dropouts on a marginal link: keep the last-known
             # state (entities stay available) until failures pile up.
             if self.data is not None and self._failures < FAILURES_BEFORE_UNAVAILABLE:
@@ -195,6 +288,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         state and bounce the switch back. The next scheduled poll reconciles.
         """
         try:
+            await self._async_settle()
             await self._client.async_set_power(on)
         except (FogMachineError, BleakError) as err:
             raise HomeAssistantError(str(err)) from err
@@ -221,21 +315,48 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         Caller must hold ``self._config_lock``.
         """
         try:
+            await self._async_settle()
             state = await write
         except (FogMachineError, BleakError) as err:
             raise HomeAssistantError(str(err)) from err
         self.async_set_updated_data(state)
 
     async def async_set_mode(self, mode: str) -> None:
-        """Set the customization mode: 'always' | 'nimble' | 'advanced'."""
-        if not isinstance(mode, str) or mode not in MODE_CHARS:
+        """Set the customization mode: 'always' | 'nimble' | 'advanced'.
+
+        The device stores only always (``EE0200.``) vs timer (``EE0201.``);
+        Nimble vs Advanced is derived from the schedule (issue #7). So
+        'nimble'/'advanced' write the timer mode and are accepted only when the
+        last-polled schedule already derives to the requested variant; to
+        switch between them, change the weekdays / windows / customizable
+        flags instead. The unverified ``EE0202.`` is never sent.
+        """
+        if not isinstance(mode, str) or mode not in MODE_NAMES:
             raise ServiceValidationError(
-                f"mode must be one of {sorted(MODE_CHARS)}, got {mode!r}"
+                f"mode must be one of {sorted(MODE_NAMES)}, got {mode!r}"
             )
         async with self._config_lock:
-            await self._async_write_config(
-                self._client.async_set_mode(MODE_CHARS[mode])
-            )
+            if mode != MODE_NAME_ALWAYS:
+                if self.data is None:
+                    raise HomeAssistantError(
+                        f"cannot set mode {mode!r}: the current schedule is "
+                        "unknown (device not polled yet)"
+                    )
+                schedule_mode = (
+                    MODE_NAME_NIMBLE
+                    if is_nimble_schedule(self.data)
+                    else MODE_NAME_ADVANCED
+                )
+                if mode != schedule_mode:
+                    raise ServiceValidationError(
+                        f"cannot set mode {mode!r}: Nimble vs Advanced is "
+                        "determined by the schedule, which currently makes "
+                        f"timer mode {schedule_mode!r}. Nimble = all weekdays "
+                        "on, time + frequency customization on, window 0 "
+                        "enabled 00:00-23:59 and no other window enabled; "
+                        "anything else is Advanced."
+                    )
+            await self._async_write_config(self._client.async_set_mode(mode))
 
     async def async_set_weekday(self, day_idx: int, enabled: bool) -> None:
         """Enable/disable one scheduled weekday (0=Monday .. 6=Sunday)."""

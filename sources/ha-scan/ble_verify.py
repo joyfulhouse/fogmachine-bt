@@ -180,13 +180,14 @@ class StepError(Exception):
 def build_noop_frame(step: str, st) -> bytes:
     """Build the frame that re-sends the device's CURRENT value for a step."""
     if step == "mode":
-        if st.mode is None:
+        if st.mode_char is None:
             raise StepError("device did not report a mode (query sub 2 missing)")
-        mode_char = {v: k for k, v in P.MODE_NAMES.items()}.get(st.mode, st.mode)
+        # Re-send the raw device char (0=always / 1=timer), never a value
+        # derived from the user-facing nimble/advanced name (issue #7).
         try:
-            return P.build_mode(mode_char)
+            return P.build_mode(st.mode_char)
         except ValueError as err:
-            raise StepError(f"device reported unknown mode {st.mode!r}") from err
+            raise StepError(f"device reported unknown mode {st.mode_char!r}") from err
     if step == "weekday":
         if not st.weekdays:
             raise StepError("device did not report weekdays (query sub 3 missing)")

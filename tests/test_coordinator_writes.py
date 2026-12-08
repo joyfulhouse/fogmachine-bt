@@ -58,8 +58,8 @@ class FakeClient:
             raise self.error
         return self.state
 
-    async def async_set_mode(self, mode_char: str) -> p.FogMachineState:
-        self.calls.append(("mode", mode_char))
+    async def async_set_mode(self, mode: str) -> p.FogMachineState:
+        self.calls.append(("mode", mode))
         return await self._result()
 
     async def async_set_weekday(self, day_index: int, on: bool) -> p.FogMachineState:
@@ -97,12 +97,55 @@ def _make(
 
 
 # --- mode ------------------------------------------------------------------ #
+def _schedule(nimble: bool) -> p.FogMachineState:
+    """Last-polled state whose schedule derives to Nimble (or Advanced)."""
+    st = p.FogMachineState(
+        mode_char=p.MODE_TIMER,
+        weekdays=[True] * 7,
+        time_customizable=True,
+        freq_customizable=True,
+        time_entries={
+            0: p.TimeEntry(0, True, 0, 0, 23, 59),
+            1: p.TimeEntry(1, not nimble, 8, 8, 9, 0),
+        },
+    )
+    st.mode = p.derive_mode(st)
+    return st
+
+
 async def test_set_mode_maps_name_and_adopts_fresh_state():
-    fresh = p.FogMachineState(mode="nimble")
+    fresh = p.FogMachineState(mode="always")
     coordinator, fake = _make(FakeClient(state=fresh))
-    await coordinator.async_set_mode("nimble")
-    assert fake.calls == [("mode", p.MODE_NIMBLE)]
+    await coordinator.async_set_mode("always")
+    assert fake.calls == [("mode", "always")]
     assert coordinator.data is fresh  # replaced with read-back, not patched
+
+
+@pytest.mark.parametrize("variant", ["nimble", "advanced"])
+async def test_set_timer_variant_allowed_when_schedule_matches(variant):
+    coordinator, fake = _make()
+    coordinator.data = _schedule(nimble=variant == "nimble")
+    await coordinator.async_set_mode(variant)
+    assert fake.calls == [("mode", variant)]
+
+
+@pytest.mark.parametrize("variant", ["nimble", "advanced"])
+async def test_set_timer_variant_rejected_when_schedule_disagrees(variant):
+    # Nimble vs Advanced is derived from the schedule (issue #7); a bare mode
+    # write cannot switch between them, so refuse with a clear error instead
+    # of writing anything (in particular never the unverified EE0202.).
+    coordinator, fake = _make()
+    coordinator.data = _schedule(nimble=variant != "nimble")
+    with pytest.raises(ServiceValidationError, match="determined by the schedule"):
+        await coordinator.async_set_mode(variant)
+    assert fake.calls == []
+
+
+async def test_set_timer_variant_needs_a_polled_schedule():
+    coordinator, fake = _make()
+    with pytest.raises(HomeAssistantError, match="not polled yet"):
+        await coordinator.async_set_mode("advanced")
+    assert fake.calls == []
 
 
 async def test_set_mode_rejects_unknown_name():

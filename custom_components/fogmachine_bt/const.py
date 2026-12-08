@@ -35,6 +35,15 @@ FAILURES_BEFORE_UNAVAILABLE = 4
 # connected elsewhere / stuck / out of range, or the entry is a cached advert
 # HA restored at startup (issue #5).
 FRESH_ADVERTISEMENT_SECONDS = 60
+# Don't connect until the device has been advertising continuously for this
+# long. Connecting on the very first advert after it reappears (power-up,
+# recovery, HA start) failed at the link layer over an ESPHome proxy, after
+# which the module went silent until power-cycled (issue #7).
+ADVERT_SETTLE_SECONDS = 20
+# Minimum retry interval after a link-layer connect *timeout* (vs. the normal
+# exponential backoff): a timed-out connect may have wedged the module, and
+# hammering it does not help (issue #7).
+CONNECT_TIMEOUT_BACKOFF = 900
 
 # --- config-write validation limits (choke point: coordinator) ---
 # Mirror the OEM app's input limits: spray duty cycle work 3–84600 s / pause
@@ -60,6 +69,8 @@ __all__ = [
     "MAX_BACKOFF_INTERVAL",
     "FAILURES_BEFORE_UNAVAILABLE",
     "FRESH_ADVERTISEMENT_SECONDS",
+    "ADVERT_SETTLE_SECONDS",
+    "CONNECT_TIMEOUT_BACKOFF",
     "MIN_WORK_SECONDS",
     "MAX_WORK_SECONDS",
     "MIN_PAUSE_SECONDS",

@@ -24,6 +24,7 @@ from homeassistant.components import bluetooth
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from custom_components.fogmachine_bt.const import (
+    ADVERT_SETTLE_SECONDS,
     DEFAULT_SCAN_INTERVAL,
     FRESH_ADVERTISEMENT_SECONDS,
 )
@@ -124,7 +125,8 @@ async def test_stale_advert_skips_connect_and_arms_recovery(monkeypatch):
 @stub_only
 async def test_connect_failure_does_not_arm_recovery(monkeypatch):
     client = FakeClient(error=FogMachineError("ESP_GATT_ERROR status=133"))
-    coordinator, _, _ = _make(monkeypatch, _info(1), client)
+    # advertising long enough to be past the connect settle period (issue #7)
+    coordinator, _, _ = _make(monkeypatch, _info(ADVERT_SETTLE_SECONDS + 1), client)
     with pytest.raises(UpdateFailed):
         await coordinator._async_update_data()
     assert client.queries == 1

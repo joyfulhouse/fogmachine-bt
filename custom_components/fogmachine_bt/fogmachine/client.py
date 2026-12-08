@@ -31,6 +31,31 @@ class FogMachineError(Exception):
     """Communication error talking to the fog machine."""
 
 
+class FogMachineConnectTimeoutError(FogMachineError):
+    """The BLE link could not be established in time.
+
+    Over an ESPHome proxy this is a link-layer connection timeout, after which
+    the FG module tends to stop advertising until power-cycled (issue #7), so
+    callers should back off harder than for other failures.
+    """
+
+
+def _is_timeout(err: BaseException) -> bool:
+    """True if ``err`` or anything in its cause chain is a TimeoutError.
+
+    bleak-retry-connector re-raises a connect timeout as ``BleakNotFoundError``
+    chained ``from`` the original ``TimeoutError``.
+    """
+    seen: set[int] = set()
+    cur: BaseException | None = err
+    while cur is not None and id(cur) not in seen:
+        if isinstance(cur, TimeoutError):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__
+    return False
+
+
 class FogMachineBLEClient:
     """Connection-managed client for one FG fog machine."""
 
@@ -69,13 +94,20 @@ class FogMachineBLEClient:
                     f"{self._name}: no BLE device available (out of range?)"
                 )
             _LOGGER.debug("%s: connecting to %s", self._name, device.address)
-            client = await establish_connection(
-                BleakClientWithServiceCache,
-                device,
-                self._name,
-                self._on_disconnected,
-                use_services_cache=True,
-            )
+            try:
+                client = await establish_connection(
+                    BleakClientWithServiceCache,
+                    device,
+                    self._name,
+                    self._on_disconnected,
+                    use_services_cache=True,
+                )
+            except (BleakError, TimeoutError) as err:
+                if _is_timeout(err):
+                    raise FogMachineConnectTimeoutError(
+                        f"{self._name}: timed out establishing the BLE link: {err}"
+                    ) from err
+                raise
             # From here on the device is connected and has stopped advertising
             # (single-central HM-10). Any failure before `return` must drop the
             # link, otherwise the leaked connection keeps the machine invisible
@@ -286,13 +318,22 @@ class FogMachineBLEClient:
                 await self.disconnect()
 
     async def async_set_mode(
-        self, mode_char: str, timeout: float = DEFAULT_COMMAND_TIMEOUT
+        self, mode: str, timeout: float = DEFAULT_COMMAND_TIMEOUT
     ) -> p.FogMachineState:
-        """Set customization mode (cmd 2) and verify via read-back."""
+        """Set the user-facing mode and verify via read-back.
+
+        Only ``EE0200.`` (always) / ``EE0201.`` (timer) are ever written.
+        Nimble vs Advanced is not a device field: it is derived from the
+        schedule (:func:`protocol.is_nimble_schedule`), so the read-back must
+        show the timer char AND a schedule that derives to ``mode``.
+        """
+        if mode not in p.MODE_NAMES:
+            raise ValueError(f"mode must be one of {p.MODE_NAMES}, got {mode!r}")
+        mode_char = p.MODE_ALWAYS if mode == p.MODE_NAME_ALWAYS else p.MODE_TIMER
         return await self._write_verified(
             p.build_mode(mode_char),
-            f"mode={p.MODE_NAMES.get(mode_char, mode_char)}",
-            lambda st: st.mode == p.MODE_NAMES.get(mode_char),
+            f"mode={mode}",
+            lambda st: st.mode_char == mode_char and st.mode == mode,
             timeout,
         )
 

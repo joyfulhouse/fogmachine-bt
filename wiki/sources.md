@@ -15,6 +15,7 @@ under `/sources/`; add new evidence and record it here. See [SCHEMA](SCHEMA.md).
 | Live-verify transcripts | `sources/ha-scan/live-verify/` | Raw `tee` transcripts of each live-verify run (request/response bytes, rc, diffs). ⚠️ empty until the human runs the gate. |
 | GitHub issue #3 | <https://github.com/joyfulhouse/fogmachine-bt/issues/3> | Field report (FG11777 + M5Stack Atom Lite proxy): setup-cancelled traceback that drove the non-blocking-setup fix; confirms power + mode on a second FG model. |
 | GitHub issue #5 | <https://github.com/joyfulhouse/fogmachine-bt/issues/5> | Field logs (FG11777, HA restart on 0.1.8): ESPHome proxy `status=133` ×3 at startup, then "not currently reachable" for 34+ min. Drove the 0.1.9 reachability fixes. |
+| GitHub issue #7 | <https://github.com/joyfulhouse/fogmachine-bt/issues/7> | Field logs (FG11777, 0.1.9, ESPHome proxy): link-layer connect timeout (`rsn 0x8`) on the first advert after power-up, then silent until power-cycled. Also two query-all frames showing Nimble/Advanced share mode char `1`. Drove the connect-settle/timeout-backoff and mode-derivation changes. |
 
 ## Key app classes (jadx) — quick map
 

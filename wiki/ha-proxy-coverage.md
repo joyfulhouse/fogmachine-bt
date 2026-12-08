@@ -65,6 +65,28 @@ from then on the FG11777 was not heard by any proxy for at least 34 min.
 hypothesis is the HM-10 believing a half-established link is up; the
 alternative is RF. Fixed in 0.1.9 (`tests/test_reachability.py`).
 
+- **Settle before connecting** (`ADVERT_SETTLE_SECONDS` = 20 s,
+  `coordinator._async_settle`). The poll does not connect until the device has
+  been advertising continuously for the settle period. This covers polls,
+  power/config writes, HA start, and the advert-triggered recovery poll. A gap
+  longer than the freshness window starts a new advertising run.
+- **Harder backoff after a connect timeout** (`CONNECT_TIMEOUT_BACKOFF` = 900 s).
+  The client raises `FogMachineConnectTimeoutError` when the BLE link setup
+  times out. After that, only a *reappearance* (a new advertising run) triggers
+  an early, settled poll.
+
+Field evidence for these two: [issue #7](https://github.com/joyfulhouse/fogmachine-bt/issues/7)
+(0.1.9). The ESPHome proxy logged `Connecting`, then ~10 s later
+`hcif disc complete … rsn 0x8` (link-layer connection timeout), and HA timed out
+after 20 s inside `establish_connection`. After that the unit stopped
+advertising until it was power-cycled. 0.1.9's advert-triggered recovery
+connected on the **first** advert after power-up. In the same report, a direct
+ESPHome `ble_client` with an hourly poll and short post-connect delays worked
+reliably. ⚠️ unverified: that the settle period alone prevents the timeout.
+That needs a field test. Every proxy connect was also logged "without cache"
+(full GATT discovery each poll, ~8.7 s even when it succeeded). That is an
+open follow-up.
+
 This makes a weak link *behave well*; it cannot make a very weak link *fast or
 certain*. Expect polls to succeed intermittently at low RSSI, and time-based
 sensors (e.g. running time) to update on a coarser cadence.
