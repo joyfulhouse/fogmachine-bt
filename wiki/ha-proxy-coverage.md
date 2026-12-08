@@ -78,11 +78,23 @@ alternative is RF. Fixed in 0.1.9 (`tests/test_reachability.py`).
     `on_connect_timeout`) sets a monotonic retry deadline that every later
     connect observes. It is cleared early only when the device *reappears*
     after being silent for longer than the 60 s freshness window (a
-    power-cycle). The proxy pausing its scan while connecting (~20 s) does
+    power-cycle). That is judged from a sample seeing stale history **or**
+    from a jump of more than 60 s between HA's own advert timestamps, which
+    can fall between two sampler ticks. The proxy pausing its scan while connecting (~20 s) does
     not count.
-- **One link attempt per operation** (`client.CONNECT_ATTEMPTS = 1`).
-  bleak-retry-connector's default of 4 retried a timed-out connect three more
-  times within about 1 s. Retries are now left to the gated coordinator.
+- **One physical link attempt per gated operation.** bleak-retry-connector
+  4.6.3 retries in two separate ways:
+  - timeouts and connect errors, up to `max_attempts` (default 4);
+  - "transient" errors (e.g. ESPHome `ESP_GATT_CONN_FAIL_ESTABLISH`, out of
+    slots, `BleakNotFoundError`, `EOFError`), up to `MAX_TRANSIENT_ERRORS` = 9
+    regardless of `max_attempts`.
+
+  Neither retry passes through the gate. The client passes `max_attempts=1`
+  and also wraps the client class (`client._single_attempt_class`, built from
+  whatever class is bound, since HA swaps in its proxy wrapper). A second
+  `connect()` on the same instance raises an exception the retry loop does not
+  catch, carrying the first attempt's error. Retries are left to the gated
+  coordinator.
 - **Run tracking samples HA's advert history**
   (`ADVERT_SAMPLE_SECONDS` = 5, `ADVERT_GAP_SECONDS` = 15). HA (habluetooth
   7.2.2 `BluetoothManager.scanner_adv_received`) suppresses integration *and*

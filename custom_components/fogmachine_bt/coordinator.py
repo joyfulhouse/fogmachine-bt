@@ -173,16 +173,19 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             self._run_start = None
             self._silent = True
             return False
-        if (
-            self._run_start is None
-            or self._last_advert_at is None
-            or info.time - self._last_advert_at > ADVERT_GAP_SECONDS
-        ):
+        gap = None if self._last_advert_at is None else info.time - self._last_advert_at
+        if self._run_start is None or gap is None or gap > ADVERT_GAP_SECONDS:
             self._run_start = info.time
         if self._last_advert_at is None or info.time > self._last_advert_at:
             self._last_advert_at = info.time
-        if self._silent:
-            self._silent = False
+        # Reappearance after real silence: either a sample saw the history go
+        # stale, or HA's own advert timestamps show a gap longer than the
+        # freshness window (which can fall between two sampler ticks).
+        reappeared = self._silent or (
+            gap is not None and gap > FRESH_ADVERTISEMENT_SECONDS
+        )
+        self._silent = False
+        if reappeared:
             self._async_on_reappeared()
         return True
 
@@ -190,8 +193,9 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     def _async_on_reappeared(self) -> None:
         """The device advertises again after being silent: recover promptly.
 
-        Only a real silent -> advertising transition (stale for longer than
-        the freshness window) counts. That clears a connect-timeout cooldown
+        Only a real silent -> advertising transition (no advert for longer
+        than the freshness window, judged from HA's advert timestamps)
+        counts. That clears a connect-timeout cooldown
         (a wedged module is silent until power-cycled; the proxy pausing its
         scan while connecting is much shorter) and triggers a poll, which
         still waits out ADVERT_SETTLE_SECONDS in the connect gate.

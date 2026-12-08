@@ -25,6 +25,7 @@ import importlib.util
 from datetime import timedelta
 from types import SimpleNamespace
 
+import bleak_retry_connector
 import pytest
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
@@ -113,9 +114,8 @@ class Radio:
     def info(self):  # noqa: ANN201
         if self.last_advert is None:
             return None
-        return SimpleNamespace(
-            device=SimpleNamespace(address=ADDRESS), time=self.last_advert
-        )
+        device = BLEDevice(ADDRESS, "FG-test", {"source": "proxy"})
+        return SimpleNamespace(device=device, time=self.last_advert)
 
     # -- GATT link (what establish_connection returns) ------------------- #
     async def establish(self, *_a, **_k):  # noqa: ANN002, ANN003
@@ -497,3 +497,137 @@ async def test_client_does_not_swallow_cancellation(monkeypatch):
     client = FogMachineBLEClient(lambda: SimpleNamespace(address=ADDRESS), "FG-test")
     with pytest.raises(asyncio.CancelledError):
         await client._ensure_connected()
+
+
+# --- round 2: transient-error retries and between-tick reappearance -------- #
+class CountingBackend:
+    """Backend client for the REAL establish_connection retry loop."""
+
+    errors: list[BaseException] = []
+    attempts: list[float] = []
+    clock: Clock | None = None
+
+    def __init__(self, *_a, **_k) -> None:
+        pass
+
+    async def connect(self, **_kwargs) -> None:
+        cls = type(self)
+        cls.attempts.append(cls.clock.now if cls.clock else 0.0)
+        raise cls.errors[min(len(cls.attempts), len(cls.errors)) - 1]
+
+    async def disconnect(self) -> None:
+        pass
+
+
+@pytest.fixture
+def backend(monkeypatch):  # noqa: ANN001, ANN201
+    class Backend(CountingBackend):
+        errors = []
+        attempts = []
+
+    monkeypatch.setattr(client_mod, "BleakClientWithServiceCache", Backend)
+    monkeypatch.setattr(
+        client_mod, "establish_connection", bleak_retry_connector.establish_connection
+    )
+    cleanups: list[float] = []
+
+    async def fast_wait_for_disconnect(_device, delay: float) -> None:  # noqa: ANN001
+        cleanups.append(delay)
+        if Backend.on_cleanup is not None:
+            Backend.on_cleanup()
+
+    Backend.on_cleanup = None
+    Backend.cleanups = cleanups
+    # Real retry loop; only its inter-attempt backoff sleep is shortened.
+    monkeypatch.setattr(
+        bleak_retry_connector, "wait_for_disconnect", fast_wait_for_disconnect
+    )
+    return Backend
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        BleakError("ESP_GATT_CONN_FAIL_ESTABLISH"),
+        BleakError("le-connection-abort-by-local"),
+        BleakError("ESP_GATT_CONN_CONN_CANCEL"),  # out-of-slots, also transient
+        BleakNotFoundError("device not found"),  # counted as transient
+        EOFError("dbus socket died"),
+    ],
+)
+async def test_real_connector_transient_errors_make_one_attempt(backend, error):
+    # Regression (round-2 finding 1): max_attempts does not cap the
+    # connector's separate transient-error retries (up to 9).
+    backend.errors = [error]
+    timeouts: list[int] = []
+    device = BLEDevice(ADDRESS, "FG-test", {"source": "proxy"})
+    client = FogMachineBLEClient(
+        lambda: device, "FG-test", on_connect_timeout=lambda: timeouts.append(1)
+    )
+    with pytest.raises((BleakError, FogMachineError)) as info:
+        await client._ensure_connected()
+    assert len(backend.attempts) == 1
+    assert timeouts == []
+    if isinstance(error, BleakError):
+        assert info.value is error  # the single real attempt's own error
+
+
+@stub_only
+async def test_reappearance_during_connector_cleanup_cannot_connect_unsettled(
+    coord, radio, clock, backend
+):
+    # Round-2 finding 1, end to end: the first attempt fails transiently
+    # while the device was in a gap; a new run starts during the connector's
+    # cleanup/backoff. No second physical attempt may happen at run age 0.
+    backend.clock = clock
+    backend.errors = [BleakError("ESP_GATT_CONN_FAIL_ESTABLISH")]
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    gate_calls: list[float] = []
+    real_gate = coord._async_connect_gate
+
+    async def counting_gate() -> None:
+        gate_calls.append(clock.now)
+        await real_gate()
+
+    coord._client._connect_gate = counting_gate
+
+    def new_run_starts() -> None:
+        clock.now += ADVERT_GAP_SECONDS + 1
+        radio.advertise()
+
+    backend.on_cleanup = new_run_starts
+    with pytest.raises(HomeAssistantError, match="ESP_GATT_CONN_FAIL_ESTABLISH"):
+        await coord.async_set_power(True)
+    assert len(backend.attempts) == 1
+    assert len(gate_calls) == 1
+
+    # The next operation goes through the gate and settles on the new run.
+    backend.errors = [BleakError("ESP_GATT_CONN_FAIL_ESTABLISH")]
+    new_run = radio.last_advert
+    with pytest.raises(HomeAssistantError):
+        await coord.async_set_power(True)
+    assert backend.attempts[1] == pytest.approx(new_run + ADVERT_SETTLE_SECONDS)
+
+
+@stub_only
+async def test_reappearance_between_sampler_ticks_clears_cooldown(coord, radio, clock):
+    # Regression (round-2 finding 2): with the real 5 s cadence, the ticks at
+    # +5..+60 s all see the last advert as fresh (age <= 60 s); the identical
+    # advert at +61 s fires no callback; the +65 s tick must still recognise
+    # the >60 s gap from HA's own timestamps.
+    entry = coord.config_entry
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    radio.connect_errors = [_link_timeout()]
+    with pytest.raises(UpdateFailed):
+        await coord._async_update_data()
+    last = radio.last_advert
+    for tick in range(5, 61, 5):
+        clock.now = last + tick
+        coord._async_sample()
+    assert not coord._silent  # no tick ever saw stale history
+    clock.now = last + 61
+    radio.advertise()  # identical payload: history only, no callback
+    clock.now = last + 65
+    coord._async_sample()
+    assert len(entry.tasks) == 1
+    assert coord._retry_after is None
