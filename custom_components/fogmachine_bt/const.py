@@ -40,9 +40,20 @@ FRESH_ADVERTISEMENT_SECONDS = 60
 # recovery, HA start) failed at the link layer over an ESPHome proxy, after
 # which the module went silent until power-cycled (issue #7).
 ADVERT_SETTLE_SECONDS = 20
-# Minimum retry interval after a link-layer connect *timeout* (vs. the normal
-# exponential backoff): a timed-out connect may have wedged the module, and
-# hammering it does not help (issue #7).
+# How the advertising run is tracked. HA suppresses callbacks for identical
+# advert payloads but updates async_last_service_info on every advert, so the
+# coordinator samples it every ADVERT_SAMPLE_SECONDS; observed advert times
+# more than ADVERT_GAP_SECONDS apart mean the device was silent (new run).
+# The gap must exceed the sample period plus the device's advert interval.
+ADVERT_SAMPLE_SECONDS = 5
+ADVERT_GAP_SECONDS = 15
+# The connect gate re-checks after each settle wait; give up after this many
+# waits if the device keeps restarting its advertising.
+SETTLE_MAX_ROUNDS = 3
+# Cooldown after a link-layer connect *timeout*: no connection of any kind
+# (poll, switch, config write) is attempted for this long, unless the device
+# reappears after being silent (power-cycled). A timed-out connect may have
+# wedged the module, and hammering it does not help (issue #7).
 CONNECT_TIMEOUT_BACKOFF = 900
 
 # --- config-write validation limits (choke point: coordinator) ---
@@ -70,6 +81,9 @@ __all__ = [
     "FAILURES_BEFORE_UNAVAILABLE",
     "FRESH_ADVERTISEMENT_SECONDS",
     "ADVERT_SETTLE_SECONDS",
+    "ADVERT_SAMPLE_SECONDS",
+    "ADVERT_GAP_SECONDS",
+    "SETTLE_MAX_ROUNDS",
     "CONNECT_TIMEOUT_BACKOFF",
     "MIN_WORK_SECONDS",
     "MAX_WORK_SECONDS",

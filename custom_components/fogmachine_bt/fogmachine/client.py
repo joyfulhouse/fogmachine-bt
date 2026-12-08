@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 from bleak.backends.characteristic import BleakGATTCharacteristic
@@ -22,6 +22,11 @@ from . import protocol as p
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_COMMAND_TIMEOUT = 15.0
+# One link attempt per operation. bleak-retry-connector's default (4) retries
+# a timed-out connect 3 more times within ~1 s; a timed-out connect can wedge
+# the FG module (issue #7), so retries are left to the coordinator's
+# settle/cooldown-gated scheduling instead.
+CONNECT_ATTEMPTS = 1
 # Delay before the single read-back retry when a verified config write is not
 # yet reflected in the device state (the firmware may commit asynchronously).
 VERIFY_RETRY_DELAY = 1.0
@@ -29,6 +34,10 @@ VERIFY_RETRY_DELAY = 1.0
 
 class FogMachineError(Exception):
     """Communication error talking to the fog machine."""
+
+
+class FogMachineCooldownError(FogMachineError):
+    """A connection was refused by the connect gate's post-timeout cooldown."""
 
 
 class FogMachineConnectTimeoutError(FogMachineError):
@@ -63,9 +72,18 @@ class FogMachineBLEClient:
         self,
         device_getter: Callable[[], BLEDevice | None],
         name: str,
+        *,
+        connect_gate: Callable[[], Awaitable[None]] | None = None,
+        on_connect_timeout: Callable[[], None] | None = None,
     ) -> None:
         self._device_getter = device_getter
         self._name = name
+        # Awaited right before every connection attempt, while the command
+        # lock is held; may wait (settle) or raise FogMachineError (refuse).
+        self._connect_gate = connect_gate
+        # Called whenever a connection attempt times out at the link layer,
+        # whichever operation (poll, switch, config write) made it.
+        self._on_connect_timeout = on_connect_timeout
         self._client: BleakClientWithServiceCache | None = None
         self._lock = asyncio.Lock()  # serialise commands (single-central device)
         self._connect_lock = asyncio.Lock()
@@ -88,6 +106,8 @@ class FogMachineBLEClient:
         async with self._connect_lock:
             if self.is_connected:
                 return self._client  # type: ignore[return-value]
+            if self._connect_gate is not None:
+                await self._connect_gate()
             device = self._device_getter()
             if device is None:
                 raise FogMachineError(
@@ -100,10 +120,13 @@ class FogMachineBLEClient:
                     device,
                     self._name,
                     self._on_disconnected,
+                    max_attempts=CONNECT_ATTEMPTS,
                     use_services_cache=True,
                 )
             except (BleakError, TimeoutError) as err:
                 if _is_timeout(err):
+                    if self._on_connect_timeout is not None:
+                        self._on_connect_timeout()
                     raise FogMachineConnectTimeoutError(
                         f"{self._name}: timed out establishing the BLE link: {err}"
                     ) from err
@@ -327,8 +350,8 @@ class FogMachineBLEClient:
         schedule (:func:`protocol.is_nimble_schedule`), so the read-back must
         show the timer char AND a schedule that derives to ``mode``.
         """
-        if mode not in p.MODE_NAMES:
-            raise ValueError(f"mode must be one of {p.MODE_NAMES}, got {mode!r}")
+        if mode not in p.MODES:
+            raise ValueError(f"mode must be one of {p.MODES}, got {mode!r}")
         mode_char = p.MODE_ALWAYS if mode == p.MODE_NAME_ALWAYS else p.MODE_TIMER
         return await self._write_verified(
             p.build_mode(mode_char),

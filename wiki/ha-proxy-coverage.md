@@ -65,15 +65,32 @@ from then on the FG11777 was not heard by any proxy for at least 34 min.
 hypothesis is the HM-10 believing a half-established link is up; the
 alternative is RF. Fixed in 0.1.9 (`tests/test_reachability.py`).
 
-- **Settle before connecting** (`ADVERT_SETTLE_SECONDS` = 20 s,
-  `coordinator._async_settle`). The poll does not connect until the device has
-  been advertising continuously for the settle period. This covers polls,
-  power/config writes, HA start, and the advert-triggered recovery poll. A gap
-  longer than the freshness window starts a new advertising run.
-- **Harder backoff after a connect timeout** (`CONNECT_TIMEOUT_BACKOFF` = 900 s).
-  The client raises `FogMachineConnectTimeoutError` when the BLE link setup
-  times out. After that, only a *reappearance* (a new advertising run) triggers
-  an early, settled poll.
+- **One connect gate, inside the serialized operation** (`coordinator._async_connect_gate`).
+  The client awaits it right before `establish_connection`, while holding its
+  command lock, so an operation queued behind another is gated when it
+  actually connects. Every wait is followed by a full re-check. The gate
+  enforces:
+  - **Settle** (`ADVERT_SETTLE_SECONDS` = 20 s): the device must have been
+    advertising continuously for 20 s. This covers polls, the switch, config
+    writes, HA start and recovery polls.
+  - **Cooldown after a link timeout** (`CONNECT_TIMEOUT_BACKOFF` = 900 s): any
+    operation's connect timeout (poll, switch or write; client hook
+    `on_connect_timeout`) sets a monotonic retry deadline that every later
+    connect observes. It is cleared early only when the device *reappears*
+    after being silent for longer than the 60 s freshness window (a
+    power-cycle). The proxy pausing its scan while connecting (~20 s) does
+    not count.
+- **One link attempt per operation** (`client.CONNECT_ATTEMPTS = 1`).
+  bleak-retry-connector's default of 4 retried a timed-out connect three more
+  times within about 1 s. Retries are now left to the gated coordinator.
+- **Run tracking samples HA's advert history**
+  (`ADVERT_SAMPLE_SECONDS` = 5, `ADVERT_GAP_SECONDS` = 15). HA (habluetooth
+  7.2.2 `BluetoothManager.scanner_adv_received`) suppresses integration *and*
+  bleak callbacks for an advert whose payload is identical to the previous
+  one. It does update the history that `async_last_service_info` returns on
+  every advert, so the coordinator samples that. Observed advert times more
+  than 15 s apart start a new run. Silences shorter than that are not
+  detected.
 
 Field evidence for these two: [issue #7](https://github.com/joyfulhouse/fogmachine-bt/issues/7)
 (0.1.9). The ESPHome proxy logged `Connecting`, then ~10 s later

@@ -93,3 +93,15 @@ def test_build_mode_never_emits_unverified_ee0202():
     assert p.build_mode(p.MODE_TIMER) == b"EE0201."
     with pytest.raises(ValueError):
         p.build_mode("2")
+
+
+def test_legacy_name_to_char_mapping_never_yields_ee0202():
+    # sources/ha-scan/ble_verify.py (immutable, not edited) re-sends the
+    # current mode via {name: char} from MODE_NAMES. With derived names this
+    # must re-send always/nimble correctly and refuse "advanced", never
+    # emitting EE0202.
+    to_char = {name: char for char, name in p.MODE_NAMES.items()}
+    assert p.build_mode(to_char["always"]) == b"EE0200."
+    assert p.build_mode(to_char["nimble"]) == b"EE0201."
+    with pytest.raises(ValueError):
+        p.build_mode(to_char["advanced"])

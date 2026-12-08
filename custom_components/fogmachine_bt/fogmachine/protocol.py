@@ -69,7 +69,16 @@ WRITABLE_MODE_CHARS = (MODE_ALWAYS, MODE_TIMER)
 MODE_NAME_ALWAYS = "always"
 MODE_NAME_NIMBLE = "nimble"
 MODE_NAME_ADVANCED = "advanced"
-MODE_NAMES = (MODE_NAME_ALWAYS, MODE_NAME_NIMBLE, MODE_NAME_ADVANCED)
+MODES = (MODE_NAME_ALWAYS, MODE_NAME_NIMBLE, MODE_NAME_ADVANCED)
+# The decompiled app's per-char names. Kept only for callers that map a
+# derived name back to a char (sources/ha-scan/ble_verify.py): "advanced"
+# maps to '2', which build_mode rejects, so such a caller fails safely
+# instead of sending EE0202. New code should use FogMachineState.mode_char.
+MODE_NAMES = {
+    MODE_ALWAYS: MODE_NAME_ALWAYS,
+    MODE_TIMER: MODE_NAME_NIMBLE,
+    MODE_LEGACY_ADVANCED: MODE_NAME_ADVANCED,
+}
 # Nimble's single all-day window (slot 00, 00:00-23:59).
 NIMBLE_WINDOW = (0, 0, 23, 59)
 
