@@ -23,7 +23,10 @@ from bleak.exc import BleakError
 from homeassistant.components import bluetooth
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
+from custom_components.fogmachine_bt import coordinator as coordinator_mod
 from custom_components.fogmachine_bt.const import (
+    ADVERT_SAMPLE_SECONDS,
+    ADVERT_SETTLE_SECONDS,
     DEFAULT_SCAN_INTERVAL,
     FRESH_ADVERTISEMENT_SECONDS,
 )
@@ -66,11 +69,16 @@ class FakeEntry:
 
 
 class FakeClient:
+    """Like the real client: runs the coordinator's connect gate first."""
+
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
         self.queries = 0
+        self.gate = None
 
     async def async_query(self) -> p.FogMachineState:
+        if self.gate is not None:
+            await self.gate()
         self.queries += 1
         if self.error is not None:
             raise self.error
@@ -88,6 +96,7 @@ def _make(monkeypatch, info, client: FakeClient | None = None):  # noqa: ANN001
     entry = FakeEntry()
     coordinator = FogMachineCoordinator(SimpleNamespace(), entry, ADDRESS)
     coordinator._client = client or FakeClient()
+    coordinator._client.gate = coordinator._async_connect_gate
     refreshes: list[int] = []
 
     async def request_refresh() -> None:
@@ -124,7 +133,8 @@ async def test_stale_advert_skips_connect_and_arms_recovery(monkeypatch):
 @stub_only
 async def test_connect_failure_does_not_arm_recovery(monkeypatch):
     client = FakeClient(error=FogMachineError("ESP_GATT_ERROR status=133"))
-    coordinator, _, _ = _make(monkeypatch, _info(1), client)
+    # advertising long enough to be past the connect settle period (issue #7)
+    coordinator, _, _ = _make(monkeypatch, _info(ADVERT_SETTLE_SECONDS + 1), client)
     with pytest.raises(UpdateFailed):
         await coordinator._async_update_data()
     assert client.queries == 1
@@ -169,16 +179,23 @@ async def test_async_start_registers_passive_listener_and_unload(monkeypatch):
         calls.append((matcher, mode))
         return "unsub"
 
+    def track_interval(hass, action, interval, **_kw):  # noqa: ANN001
+        calls.append((action, interval))
+        return "unsub-sampler"
+
     monkeypatch.setattr(bluetooth, "async_register_callback", register, raising=False)
+    monkeypatch.setattr(coordinator_mod, "async_track_time_interval", track_interval)
     coordinator, entry, _ = _make(monkeypatch, None)
     coordinator.async_start()
     assert calls == [
         (
             {"address": ADDRESS, "connectable": True},
             bluetooth.BluetoothScanningMode.PASSIVE,
-        )
+        ),
+        # HA drops callbacks for identical adverts; the sampler reads history.
+        (coordinator._async_sample, timedelta(seconds=ADVERT_SAMPLE_SECONDS)),
     ]
-    assert entry.unloads == ["unsub"]
+    assert entry.unloads == ["unsub", "unsub-sampler"]
 
 
 # --- client: no leaked GATT link ------------------------------------------- #

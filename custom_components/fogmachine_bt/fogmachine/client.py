@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
+from typing import NoReturn
 
 from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
@@ -22,6 +24,14 @@ from . import protocol as p
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_COMMAND_TIMEOUT = 15.0
+# One physical link attempt per (gated) operation. bleak-retry-connector
+# retries a timed-out connect up to max_attempts times, and separately retries
+# "transient" errors (e.g. ESPHome ESP_GATT_CONN_FAIL_ESTABLISH) up to 9 times
+# regardless of max_attempts. Each retry would bypass the coordinator's
+# settle/cooldown gate, and a failed connect can wedge the FG module (issue
+# #7). So max_attempts=1 caps the counted path and _single_attempt_class stops
+# the transient path; retries are left to the gated coordinator scheduling.
+CONNECT_ATTEMPTS = 1
 # Delay before the single read-back retry when a verified config write is not
 # yet reflected in the device state (the firmware may commit asynchronously).
 VERIFY_RETRY_DELAY = 1.0
@@ -31,6 +41,78 @@ class FogMachineError(Exception):
     """Communication error talking to the fog machine."""
 
 
+class FogMachineCooldownError(FogMachineError):
+    """A connection was refused by the connect gate's post-timeout cooldown."""
+
+
+class FogMachineConnectTimeoutError(FogMachineError):
+    """The BLE link could not be established in time.
+
+    Over an ESPHome proxy this is a link-layer connection timeout, after which
+    the FG module tends to stop advertising until power-cycled (issue #7), so
+    callers should back off harder than for other failures.
+    """
+
+
+class _RetrySuppressedError(Exception):
+    """Raised by the one-shot client on a 2nd connect() within one operation.
+
+    Deliberately not a BleakError / TimeoutError / KeyError / EOFError /
+    BrokenPipeError, which are the types establish_connection's retry loop
+    catches, so it propagates straight out of the loop carrying the error of
+    the single real attempt.
+    """
+
+    def __init__(self, first_error: BaseException | None) -> None:
+        super().__init__("connection retry suppressed")
+        self.first_error = first_error
+
+
+@functools.cache
+def _single_attempt_class(base: type) -> type:
+    """Subclass ``base`` so each instance makes at most one connect() call.
+
+    establish_connection creates one client instance per operation and loops
+    over ``client.connect()``; the second call never reaches the radio.
+    Built lazily from whatever class is bound at connect time, because Home
+    Assistant replaces ``BleakClientWithServiceCache`` with its proxy-aware
+    wrapper at runtime.
+    """
+
+    class _SingleAttemptClient(base):  # type: ignore[valid-type, misc]
+        _fm_attempted = False
+        _fm_first_error: BaseException | None = None
+
+        async def connect(self, *args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+            if self._fm_attempted:
+                raise _RetrySuppressedError(self._fm_first_error)
+            self._fm_attempted = True
+            try:
+                return await super().connect(*args, **kwargs)
+            except BaseException as err:
+                self._fm_first_error = err
+                raise
+
+    _SingleAttemptClient.__name__ = f"SingleAttempt{base.__name__}"
+    return _SingleAttemptClient
+
+
+def _is_timeout(err: BaseException) -> bool:
+    """True if ``err`` or anything in its cause chain is a TimeoutError.
+
+    bleak-retry-connector re-raises a connect timeout as ``BleakNotFoundError``
+    chained ``from`` the original ``TimeoutError``.
+    """
+    seen: set[int] = set()
+    cur: BaseException | None = err
+    while cur is not None and id(cur) not in seen:
+        if isinstance(cur, TimeoutError):
+            return True
+        seen.add(id(cur))
+        cur = cur.__cause__
+    return False
+
+
 class FogMachineBLEClient:
     """Connection-managed client for one FG fog machine."""
 
@@ -38,9 +120,18 @@ class FogMachineBLEClient:
         self,
         device_getter: Callable[[], BLEDevice | None],
         name: str,
+        *,
+        connect_gate: Callable[[], Awaitable[None]] | None = None,
+        on_connect_timeout: Callable[[], None] | None = None,
     ) -> None:
         self._device_getter = device_getter
         self._name = name
+        # Awaited right before every connection attempt, while the command
+        # lock is held; may wait (settle) or raise FogMachineError (refuse).
+        self._connect_gate = connect_gate
+        # Called whenever a connection attempt times out at the link layer,
+        # whichever operation (poll, switch, config write) made it.
+        self._on_connect_timeout = on_connect_timeout
         self._client: BleakClientWithServiceCache | None = None
         self._lock = asyncio.Lock()  # serialise commands (single-central device)
         self._connect_lock = asyncio.Lock()
@@ -63,19 +154,27 @@ class FogMachineBLEClient:
         async with self._connect_lock:
             if self.is_connected:
                 return self._client  # type: ignore[return-value]
+            if self._connect_gate is not None:
+                await self._connect_gate()
             device = self._device_getter()
             if device is None:
                 raise FogMachineError(
                     f"{self._name}: no BLE device available (out of range?)"
                 )
             _LOGGER.debug("%s: connecting to %s", self._name, device.address)
-            client = await establish_connection(
-                BleakClientWithServiceCache,
-                device,
-                self._name,
-                self._on_disconnected,
-                use_services_cache=True,
-            )
+            try:
+                client = await establish_connection(
+                    _single_attempt_class(BleakClientWithServiceCache),
+                    device,
+                    self._name,
+                    self._on_disconnected,
+                    max_attempts=CONNECT_ATTEMPTS,
+                    use_services_cache=True,
+                )
+            except _RetrySuppressedError as suppressed:
+                self._raise_connect_error(suppressed.first_error or suppressed)
+            except (BleakError, TimeoutError) as err:
+                self._raise_connect_error(err)
             # From here on the device is connected and has stopped advertising
             # (single-central HM-10). Any failure before `return` must drop the
             # link, otherwise the leaked connection keeps the machine invisible
@@ -115,6 +214,18 @@ class FogMachineBLEClient:
                 raise
             _LOGGER.debug("%s: connected + notifications enabled", self._name)
             return client
+
+    def _raise_connect_error(self, err: BaseException) -> NoReturn:
+        """Classify the single connect attempt's failure and raise it."""
+        if _is_timeout(err):
+            if self._on_connect_timeout is not None:
+                self._on_connect_timeout()
+            raise FogMachineConnectTimeoutError(
+                f"{self._name}: timed out establishing the BLE link: {err}"
+            ) from err
+        if isinstance(err, BleakError):
+            raise err
+        raise FogMachineError(f"{self._name}: BLE connect failed: {err!r}") from err
 
     def _on_disconnected(self, _client: BleakClientWithServiceCache) -> None:
         _LOGGER.debug("%s: disconnected", self._name)
@@ -286,13 +397,22 @@ class FogMachineBLEClient:
                 await self.disconnect()
 
     async def async_set_mode(
-        self, mode_char: str, timeout: float = DEFAULT_COMMAND_TIMEOUT
+        self, mode: str, timeout: float = DEFAULT_COMMAND_TIMEOUT
     ) -> p.FogMachineState:
-        """Set customization mode (cmd 2) and verify via read-back."""
+        """Set the user-facing mode and verify via read-back.
+
+        Only ``EE0200.`` (always) / ``EE0201.`` (timer) are ever written.
+        Nimble vs Advanced is not a device field: it is derived from the
+        schedule (:func:`protocol.is_nimble_schedule`), so the read-back must
+        show the timer char AND a schedule that derives to ``mode``.
+        """
+        if mode not in p.MODES:
+            raise ValueError(f"mode must be one of {p.MODES}, got {mode!r}")
+        mode_char = p.MODE_ALWAYS if mode == p.MODE_NAME_ALWAYS else p.MODE_TIMER
         return await self._write_verified(
             p.build_mode(mode_char),
-            f"mode={p.MODE_NAMES.get(mode_char, mode_char)}",
-            lambda st: st.mode == p.MODE_NAMES.get(mode_char),
+            f"mode={mode}",
+            lambda st: st.mode_char == mode_char and st.mode == mode,
             timeout,
         )
 

@@ -75,12 +75,12 @@ def _make_client() -> FogMachineBLEClient:
 async def test_set_mode_success_write_then_verify_on_same_connection():
     client = _make_client()
     link = ScriptedLink(
-        client, [_ack(p.CMD_MODE), _query_reply(mode_char=p.MODE_ADVANCED)]
+        client, [_ack(p.CMD_MODE), _query_reply(mode_char=p.MODE_TIMER)]
     )
-    state = await client.async_set_mode(p.MODE_ADVANCED)
+    state = await client.async_set_mode("advanced")
     assert state.mode == "advanced"
     # exactly one write + one query, then the connection is released
-    assert link.requests == [b"EE0202.", b"EE000."]
+    assert link.requests == [b"EE0201.", b"EE000."]
     assert link.disconnects == 1
 
 
@@ -97,12 +97,12 @@ async def test_set_mode_mismatch_retries_read_once_then_succeeds(monkeypatch):
         [
             _ack(p.CMD_MODE),
             _query_reply(mode_char=p.MODE_ALWAYS),  # stale on first read-back
-            _query_reply(mode_char=p.MODE_ADVANCED),
+            _query_reply(mode_char=p.MODE_TIMER),
         ],
     )
-    state = await client.async_set_mode(p.MODE_ADVANCED)
+    state = await client.async_set_mode("advanced")
     assert state.mode == "advanced"
-    assert link.requests == [b"EE0202.", b"EE000.", b"EE000."]
+    assert link.requests == [b"EE0201.", b"EE000.", b"EE000."]
     # the retry pause is real: exactly one sleep of VERIFY_RETRY_DELAY
     assert sleeps == [client_mod.VERIFY_RETRY_DELAY]
     assert link.disconnects == 1
@@ -120,7 +120,7 @@ async def test_set_mode_persistent_mismatch_raises(monkeypatch):
         ],
     )
     with pytest.raises(FogMachineError):
-        await client.async_set_mode(p.MODE_ADVANCED)
+        await client.async_set_mode("advanced")
     assert len(link.requests) == 3  # write + two read-backs, then give up
     assert link.disconnects == 1
 
@@ -130,11 +130,11 @@ async def test_ack_for_wrong_command_raises_even_if_read_back_matches():
     # A stale power ack (rc 0) arrives instead of the mode ack; the read-back
     # would coincidentally match the intent — it must still raise.
     link = ScriptedLink(
-        client, [_ack(p.CMD_POWER), _query_reply(mode_char=p.MODE_ADVANCED)]
+        client, [_ack(p.CMD_POWER), _query_reply(mode_char=p.MODE_TIMER)]
     )
     with pytest.raises(FogMachineError):
-        await client.async_set_mode(p.MODE_ADVANCED)
-    assert link.requests == [b"EE0202."]  # no read-back after a mismatched ack
+        await client.async_set_mode("advanced")
+    assert link.requests == [b"EE0201."]  # no read-back after a mismatched ack
     assert link.disconnects == 1
 
 
@@ -142,8 +142,8 @@ async def test_write_rejected_by_device_raises_without_read_back():
     client = _make_client()
     link = ScriptedLink(client, [_ack(p.CMD_MODE, rc=p.RC_FAIL)])
     with pytest.raises(FogMachineError):
-        await client.async_set_mode(p.MODE_ADVANCED)
-    assert link.requests == [b"EE0202."]  # no query after a rejected write
+        await client.async_set_mode("advanced")
+    assert link.requests == [b"EE0201."]  # no query after a rejected write
     assert link.disconnects == 1
 
 
@@ -195,3 +195,35 @@ async def test_set_customizable_toggles_verify():
     state = await client.async_set_freq_customizable(False)
     assert state.freq_customizable is False
     assert link.requests == [b"EE0501.", b"EE000."]
+
+
+async def test_set_mode_nimble_writes_timer_and_verifies_derived_mode(monkeypatch):
+    # Issue #7: nimble/advanced share the device's timer char ('1'); the
+    # read-back must also derive to the requested variant from the schedule.
+    monkeypatch.setattr(client_mod, "VERIFY_RETRY_DELAY", 0.0)
+    nimble = _query_reply(
+        mode_char=p.MODE_TIMER,
+        weekdays="0000000",
+        time_cust="0",
+        freq_cust="0",
+        time_entry="00000002359",
+    )
+    client = _make_client()
+    link = ScriptedLink(client, [_ack(p.CMD_MODE), nimble])
+    state = await client.async_set_mode("nimble")
+    assert state.mode == "nimble"
+    assert link.requests == [b"EE0201.", b"EE000."]
+
+    advanced = _query_reply(mode_char=p.MODE_TIMER)  # schedule is not Nimble
+    client = _make_client()
+    link = ScriptedLink(client, [_ack(p.CMD_MODE), advanced, advanced])
+    with pytest.raises(FogMachineError, match="not reflected"):
+        await client.async_set_mode("nimble")
+
+
+async def test_set_mode_rejects_unknown_name_without_writing():
+    client = _make_client()
+    link = ScriptedLink(client, [])
+    with pytest.raises(ValueError):
+        await client.async_set_mode("2")
+    assert link.requests == []

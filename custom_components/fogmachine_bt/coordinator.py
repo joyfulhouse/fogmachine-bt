@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
@@ -14,9 +14,14 @@ from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import (
+    ADVERT_GAP_SECONDS,
+    ADVERT_SAMPLE_SECONDS,
+    ADVERT_SETTLE_SECONDS,
+    CONNECT_TIMEOUT_BACKOFF,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     FAILURES_BEFORE_UNAVAILABLE,
@@ -28,9 +33,23 @@ from .const import (
     MIN_PAUSE_SECONDS,
     MIN_WINDOW_TO_MINUTES,
     MIN_WORK_SECONDS,
+    SETTLE_MAX_ROUNDS,
 )
-from .fogmachine.client import FogMachineBLEClient, FogMachineError
-from .fogmachine.protocol import MODE_CHARS, FogMachineState, FreqEntry, TimeEntry
+from .fogmachine.client import (
+    FogMachineBLEClient,
+    FogMachineCooldownError,
+    FogMachineError,
+)
+from .fogmachine.protocol import (
+    MODE_NAME_ADVANCED,
+    MODE_NAME_ALWAYS,
+    MODE_NAME_NIMBLE,
+    MODES,
+    FogMachineState,
+    FreqEntry,
+    TimeEntry,
+    is_nimble_schedule,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,14 +104,35 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             config_entry=entry,
         )
         self.address = address
-        self._client = FogMachineBLEClient(self._get_device, entry.title or address)
+        self._client = FogMachineBLEClient(
+            self._get_device,
+            entry.title or address,
+            connect_gate=self._async_connect_gate,
+            on_connect_timeout=self._record_connect_timeout,
+        )
         self._failures = 0
-        # Set when a poll found no fresh advertisement; the next fresh
-        # advertisement then triggers an immediate poll (see _async_on_advert).
+        # Set when a connect was refused because the device was silent; its
+        # reappearance then triggers an immediate (settled) poll.
         self._awaiting_advert = False
+        # Monotonic deadline before which no connection may be attempted,
+        # set by a link-level connect timeout (issue #7). Enforced by the
+        # connect gate, so polls, switch presses, config writes and queued
+        # operations all observe it.
+        self._retry_after: float | None = None
+        # Advertising-run tracking (see _observe): start of the current
+        # uninterrupted run, newest advert time seen, and whether the device
+        # was last observed silent (stale for > FRESH_ADVERTISEMENT_SECONDS).
+        self._run_start: float | None = None
+        self._last_advert_at: float | None = None
+        self._silent = False
         # Serialises config writes so a cmd 6/7 partial-delta merge cannot
         # read self.data while another write is in flight (lost update).
         self._config_lock = asyncio.Lock()
+
+    def _last_info(self) -> bluetooth.BluetoothServiceInfoBleak | None:
+        return bluetooth.async_last_service_info(
+            self.hass, self.address, connectable=True
+        )
 
     def _get_device(self) -> BLEDevice | None:
         """Return the device only if a proxy heard it advertise recently.
@@ -104,9 +144,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         then just burns attempts (ESPHome ``status=133``) against a unit that
         is not listening (issue #5).
         """
-        info = bluetooth.async_last_service_info(
-            self.hass, self.address, connectable=True
-        )
+        info = self._last_info()
         if info is None or not self._is_fresh(info):
             return None
         return info.device
@@ -115,9 +153,68 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     def _is_fresh(info: bluetooth.BluetoothServiceInfoBleak) -> bool:
         return monotonic_time_coarse() - info.time <= FRESH_ADVERTISEMENT_SECONDS
 
+    # -- advertising-run tracking ----------------------------------------- #
+    # HA suppresses integration (and bleak) advertisement callbacks for
+    # payloads identical to the previous one, but it updates the history
+    # behind async_last_service_info on every advertisement. So runs are
+    # tracked by sampling that history every ADVERT_SAMPLE_SECONDS (plus on
+    # callbacks and in the connect gate), not by counting callbacks.
+
+    def _observe(self, info: bluetooth.BluetoothServiceInfoBleak | None) -> bool:
+        """Update run tracking from the latest advert; return True if fresh.
+
+        A new run starts on the first fresh observation after the device was
+        seen stale, or when consecutive observed advert times are more than
+        ADVERT_GAP_SECONDS apart (observed times are a subsequence of the real
+        advert times, so any real gap that long shows up as a jump at least
+        that long; sampling more often than the gap keeps false jumps out).
+        """
+        if info is None or not self._is_fresh(info):
+            self._run_start = None
+            self._silent = True
+            return False
+        gap = None if self._last_advert_at is None else info.time - self._last_advert_at
+        if self._run_start is None or gap is None or gap > ADVERT_GAP_SECONDS:
+            self._run_start = info.time
+        if self._last_advert_at is None or info.time > self._last_advert_at:
+            self._last_advert_at = info.time
+        # Reappearance after real silence: either a sample saw the history go
+        # stale, or HA's own advert timestamps show a gap longer than the
+        # freshness window (which can fall between two sampler ticks).
+        reappeared = self._silent or (
+            gap is not None and gap > FRESH_ADVERTISEMENT_SECONDS
+        )
+        self._silent = False
+        if reappeared:
+            self._async_on_reappeared()
+        return True
+
+    @callback
+    def _async_on_reappeared(self) -> None:
+        """The device advertises again after being silent: recover promptly.
+
+        Only a real silent -> advertising transition (no advert for longer
+        than the freshness window, judged from HA's advert timestamps)
+        counts. That clears a connect-timeout cooldown
+        (a wedged module is silent until power-cycled; the proxy pausing its
+        scan while connecting is much shorter) and triggers a poll, which
+        still waits out ADVERT_SETTLE_SECONDS in the connect gate.
+        """
+        if not (self._awaiting_advert or self._retry_after is not None):
+            return
+        self._awaiting_advert = False
+        self._retry_after = None
+        self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
+        _LOGGER.debug("%s: advertising again; polling now", self.address)
+        self.config_entry.async_create_background_task(
+            self.hass,
+            self.async_request_refresh(),
+            name=f"{DOMAIN} advert refresh {self.address}",
+        )
+
     @callback
     def async_start(self) -> None:
-        """Listen for advertisements so recovery doesn't wait out the backoff."""
+        """Watch the device's advertisements for run tracking and recovery."""
         assert self.config_entry is not None
         self.config_entry.async_on_unload(
             bluetooth.async_register_callback(
@@ -129,6 +226,14 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
                 bluetooth.BluetoothScanningMode.PASSIVE,
             )
         )
+        self.config_entry.async_on_unload(
+            async_track_time_interval(
+                self.hass,
+                self._async_sample,
+                timedelta(seconds=ADVERT_SAMPLE_SECONDS),
+                name=f"{DOMAIN} advert sampler {self.address}",
+            )
+        )
 
     @callback
     def _async_on_advert(
@@ -136,22 +241,59 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         info: bluetooth.BluetoothServiceInfoBleak,
         _change: bluetooth.BluetoothChange,
     ) -> None:
-        """Poll as soon as an unreachable device advertises again.
+        """A (non-duplicate) advertisement: update tracking immediately."""
+        self._observe(info)
 
-        Fires only on the unreachable -> advertising transition, never on every
-        advert. Connect *failures* to an advertising device stay on the normal
-        backoff, so a flaky unit isn't hammered.
+    @callback
+    def _async_sample(self, _now: datetime | None = None) -> None:
+        """Periodic sample of HA's advert history (sees identical adverts)."""
+        self._observe(self._last_info())
+
+    # -- connect gate (runs inside the client's serialized connect) ------- #
+    async def _async_connect_gate(self) -> None:
+        """Allow a connection only when it is safe to try.
+
+        Called by the client right before ``establish_connection``, while it
+        holds its command lock, so an operation queued behind another one is
+        gated at the moment it actually connects. Every wait is followed by a
+        full re-check. Raises :class:`FogMachineError` to refuse.
         """
-        if not self._awaiting_advert or not self._is_fresh(info):
-            return
-        self._awaiting_advert = False
-        self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
-        _LOGGER.debug("%s: advertising again; polling now", self.address)
-        self.config_entry.async_create_background_task(
-            self.hass,
-            self.async_request_refresh(),
-            name=f"{DOMAIN} advert refresh {self.address}",
+        for _ in range(SETTLE_MAX_ROUNDS):
+            now = monotonic_time_coarse()
+            if self._retry_after is not None:
+                if now < self._retry_after:
+                    raise FogMachineCooldownError(
+                        f"{self.address}: not connecting for another "
+                        f"{int(self._retry_after - now)}s after a BLE connect "
+                        "timeout (power-cycling the machine retries sooner)"
+                    )
+                self._retry_after = None
+            if not self._observe(self._last_info()):
+                self._awaiting_advert = True
+                raise FogMachineError(
+                    f"{self.address} not currently reachable by any Bluetooth proxy"
+                )
+            assert self._run_start is not None
+            wait = self._run_start + ADVERT_SETTLE_SECONDS - now
+            if wait <= 0:
+                return
+            _LOGGER.debug(
+                "%s: advertising for <%ss; waiting %.1fs before connecting",
+                self.address,
+                ADVERT_SETTLE_SECONDS,
+                wait,
+            )
+            await asyncio.sleep(wait)
+        raise FogMachineError(
+            f"{self.address}: advertising kept restarting; not connecting"
         )
+
+    @callback
+    def _record_connect_timeout(self) -> None:
+        """A link-level connect timed out (any operation): start the cooldown."""
+        self._retry_after = monotonic_time_coarse() + CONNECT_TIMEOUT_BACKOFF
+        if self.update_interval < timedelta(seconds=CONNECT_TIMEOUT_BACKOFF):
+            self.update_interval = timedelta(seconds=CONNECT_TIMEOUT_BACKOFF)
 
     def _on_success(self) -> None:
         self._failures = 0
@@ -160,15 +302,12 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     def _on_failure(self) -> None:
         self._failures += 1
         backoff = min(DEFAULT_SCAN_INTERVAL * 2**self._failures, MAX_BACKOFF_INTERVAL)
+        if self._retry_after is not None:
+            backoff = max(backoff, self._retry_after - monotonic_time_coarse())
         self.update_interval = timedelta(seconds=backoff)
 
     async def _async_update_data(self) -> FogMachineState:
         try:
-            if self._get_device() is None:
-                self._awaiting_advert = True
-                raise FogMachineError(
-                    f"{self.address} not currently reachable by any Bluetooth proxy"
-                )
             data = await self._client.async_query()
             self._on_success()
             return data
@@ -227,15 +366,41 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         self.async_set_updated_data(state)
 
     async def async_set_mode(self, mode: str) -> None:
-        """Set the customization mode: 'always' | 'nimble' | 'advanced'."""
-        if not isinstance(mode, str) or mode not in MODE_CHARS:
+        """Set the customization mode: 'always' | 'nimble' | 'advanced'.
+
+        The device stores only always (``EE0200.``) vs timer (``EE0201.``);
+        Nimble vs Advanced is derived from the schedule (issue #7). So
+        'nimble'/'advanced' write the timer mode and are accepted only when the
+        last-polled schedule already derives to the requested variant; to
+        switch between them, change the weekdays / windows / customizable
+        flags instead. The unverified ``EE0202.`` is never sent.
+        """
+        if not isinstance(mode, str) or mode not in MODES:
             raise ServiceValidationError(
-                f"mode must be one of {sorted(MODE_CHARS)}, got {mode!r}"
+                f"mode must be one of {sorted(MODES)}, got {mode!r}"
             )
         async with self._config_lock:
-            await self._async_write_config(
-                self._client.async_set_mode(MODE_CHARS[mode])
-            )
+            if mode != MODE_NAME_ALWAYS:
+                if self.data is None:
+                    raise HomeAssistantError(
+                        f"cannot set mode {mode!r}: the current schedule is "
+                        "unknown (device not polled yet)"
+                    )
+                schedule_mode = (
+                    MODE_NAME_NIMBLE
+                    if is_nimble_schedule(self.data)
+                    else MODE_NAME_ADVANCED
+                )
+                if mode != schedule_mode:
+                    raise ServiceValidationError(
+                        f"cannot set mode {mode!r}: Nimble vs Advanced is "
+                        "determined by the schedule, which currently makes "
+                        f"timer mode {schedule_mode!r}. Nimble = all weekdays "
+                        "on, time + frequency customization on, window 0 "
+                        "enabled 00:00-23:59 and no other window enabled; "
+                        "anything else is Advanced."
+                    )
+            await self._async_write_config(self._client.async_set_mode(mode))
 
     async def async_set_weekday(self, day_idx: int, enabled: bool) -> None:
         """Enable/disable one scheduled weekday (0=Monday .. 6=Sunday)."""

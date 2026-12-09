@@ -65,6 +65,57 @@ from then on the FG11777 was not heard by any proxy for at least 34 min.
 hypothesis is the HM-10 believing a half-established link is up; the
 alternative is RF. Fixed in 0.1.9 (`tests/test_reachability.py`).
 
+- **One connect gate, inside the serialized operation** (`coordinator._async_connect_gate`).
+  The client awaits it right before `establish_connection`, while holding its
+  command lock, so an operation queued behind another is gated when it
+  actually connects. Every wait is followed by a full re-check. The gate
+  enforces:
+  - **Settle** (`ADVERT_SETTLE_SECONDS` = 20 s): the device must have been
+    advertising continuously for 20 s. This covers polls, the switch, config
+    writes, HA start and recovery polls.
+  - **Cooldown after a link timeout** (`CONNECT_TIMEOUT_BACKOFF` = 900 s): any
+    operation's connect timeout (poll, switch or write; client hook
+    `on_connect_timeout`) sets a monotonic retry deadline that every later
+    connect observes. It is cleared early only when the device *reappears*
+    after being silent for longer than the 60 s freshness window (a
+    power-cycle). That is judged from a sample seeing stale history **or**
+    from a jump of more than 60 s between HA's own advert timestamps, which
+    can fall between two sampler ticks. The proxy pausing its scan while connecting (~20 s) does
+    not count.
+- **One physical link attempt per gated operation.** bleak-retry-connector
+  4.6.3 retries in two separate ways:
+  - timeouts and connect errors, up to `max_attempts` (default 4);
+  - "transient" errors (e.g. ESPHome `ESP_GATT_CONN_FAIL_ESTABLISH`, out of
+    slots, `BleakNotFoundError`, `EOFError`), up to `MAX_TRANSIENT_ERRORS` = 9
+    regardless of `max_attempts`.
+
+  Neither retry passes through the gate. The client passes `max_attempts=1`
+  and also wraps the client class (`client._single_attempt_class`, built from
+  whatever class is bound, since HA swaps in its proxy wrapper). A second
+  `connect()` on the same instance raises an exception the retry loop does not
+  catch, carrying the first attempt's error. Retries are left to the gated
+  coordinator.
+- **Run tracking samples HA's advert history**
+  (`ADVERT_SAMPLE_SECONDS` = 5, `ADVERT_GAP_SECONDS` = 15). HA (habluetooth
+  7.2.2 `BluetoothManager.scanner_adv_received`) suppresses integration *and*
+  bleak callbacks for an advert whose payload is identical to the previous
+  one. It does update the history that `async_last_service_info` returns on
+  every advert, so the coordinator samples that. Observed advert times more
+  than 15 s apart start a new run. Silences shorter than that are not
+  detected.
+
+Field evidence for these two: [issue #7](https://github.com/joyfulhouse/fogmachine-bt/issues/7)
+(0.1.9). The ESPHome proxy logged `Connecting`, then ~10 s later
+`hcif disc complete … rsn 0x8` (link-layer connection timeout), and HA timed out
+after 20 s inside `establish_connection`. After that the unit stopped
+advertising until it was power-cycled. 0.1.9's advert-triggered recovery
+connected on the **first** advert after power-up. In the same report, a direct
+ESPHome `ble_client` with an hourly poll and short post-connect delays worked
+reliably. ⚠️ unverified: that the settle period alone prevents the timeout.
+That needs a field test. Every proxy connect was also logged "without cache"
+(full GATT discovery each poll, ~8.7 s even when it succeeded). That is an
+open follow-up.
+
 This makes a weak link *behave well*; it cannot make a very weak link *fast or
 certain*. Expect polls to succeed intermittently at low RSSI, and time-based
 sensors (e.g. running time) to update on a coarser cadence.

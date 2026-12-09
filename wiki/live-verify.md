@@ -95,6 +95,14 @@ step per invocation. Power must read OFF or the tool refuses.
 - [ ] **Step 1 — cmd `2` (mode)**: re-send the current mode.
       Worst case if the protocol surprises us: mode changes while power is off
       → visible in diff, revertable in the app.
+      ⚠️ Since #7, `mode` is *derived* (always/nimble/advanced). The probe
+      maps the derived name back through `protocol.MODE_NAMES`, so a unit
+      whose schedule derives to Advanced maps to `2`. `build_mode` rejects
+      that, so the step refuses with "unknown mode" and never sends
+      `EE0202.`. It re-sends correctly for always (`EE0200.`) and nimble
+      (`EE0201.`). For an Advanced unit, verify `EE0201.` by hand from the
+      raw `mode_char`. The probe lives under immutable `sources/`, so it was
+      deliberately not edited.
 
   ```sh
   uv run sources/ha-scan/ble_verify.py --noop-mode --confirm-writes

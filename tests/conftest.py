@@ -117,6 +117,12 @@ def _install_homeassistant_stubs() -> None:
     bluetooth.BluetoothServiceInfoBleak = BluetoothServiceInfoBleak
 
     helpers = _register("homeassistant.helpers")
+    event = _register("homeassistant.helpers.event")
+
+    def async_track_time_interval(*_args, **_kwargs):
+        return lambda: None
+
+    event.async_track_time_interval = async_track_time_interval
     update_coordinator = _register("homeassistant.helpers.update_coordinator")
 
     class UpdateFailed(HomeAssistantError):
@@ -161,6 +167,7 @@ def _install_homeassistant_stubs() -> None:
     components.bluetooth = bluetooth
     ha.helpers = helpers
     helpers.update_coordinator = update_coordinator
+    helpers.event = event
 
 
 def _install_bluetooth_data_tools_stub() -> None:

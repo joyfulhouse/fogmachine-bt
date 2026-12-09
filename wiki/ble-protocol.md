@@ -40,7 +40,7 @@ flags.
 |---|---|---|---|
 | `0` | Query / RunTime | empty = *query-all*; or a single subId char. **First-ever query** instead carries a clock-sync: `+` + `yyyyMMddHHmmss` + weekdayIdx | concatenation of sub-blocks — see below |
 | `1` | Power | 1 char: `0`=ON / `1`=OFF | (none/echo) |
-| `2` | Customization mode | 1 char: `0`=AlwaysSpray / `1`=Nimble / `2`=AdvancedSet | mode char |
+| `2` | Customization mode | 1 char: `0`=AlwaysSpray / `1`=timer (app: `1`=Nimble / `2`=AdvancedSet — see note below) | mode char |
 | `3` | Weekday (per day) | 2 chars: `<dayIdx 0-6>` + `<0=on/1=off>` | 1 char: day idx echoed |
 | `4` | Time-customizable toggle | 1 char: `0`=on / `1`=off | 1 char |
 | `5` | Freq-customizable toggle | 1 char: `0`=on / `1`=off | 1 char |
@@ -66,7 +66,17 @@ flags.
   `seq(2)` `enabled(1)` `workSec(5)` `pauseSec(5)` (`getCustomizedFreq`,
   `DecimalFormat("00000")`). work 3–84600 s, pause 5–84600 s. This is the
   spray-on / spray-off duty cycle ("frequency").
-- **Customization mode** (cmd `2`, sub `2`): 1 char `0/1/2` as above.
+- **Customization mode** (cmd `2`, sub `2`): 1 char. The decompiled app defines
+  `0/1/2` = Always/Nimble/Advanced, **but a live FG11777 reports `1` for both the
+  app's Nimble and Advanced screens** ([issue #7](https://github.com/joyfulhouse/fogmachine-bt/issues/7)).
+  So the device stores only `0`=always / `1`=timer, and the app derives
+  Nimble vs Advanced from the schedule. Nimble = timer mode, all 7 weekdays on,
+  cmd 4 + cmd 5 flags on, window `00` enabled 00:00–23:59, and no other window
+  enabled; anything else is Advanced. Field evidence: the two captured frames
+  differ only in window `01`'s enabled flag. `2` has never been seen on a device
+  and `EE0202.` has never been verified, so the integration never sends it
+  (`protocol.is_nimble_schedule` / `derive_mode`, `tests/test_mode_derivation.py`).
+  ⚠️ unverified: whether the app also writes `EE0202.` on other firmware.
 
 ### Query-all response structure
 

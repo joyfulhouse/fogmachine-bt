@@ -56,12 +56,31 @@ CMD_DATETIME = "+"
 ON = "0"
 OFF = "1"
 
-# customization mode chars
+# customization mode: the device stores only always-spray vs timer (issue #7).
+# The decompiled app names '1' "nimble" and '2' "advanced", but a live FG11777
+# reports '1' for BOTH the app's Nimble and Advanced screens; the two differ
+# only in the schedule (see is_nimble_schedule). '2' has never been observed
+# on a device, so it is parsed for compatibility but never written.
 MODE_ALWAYS = "0"
-MODE_NIMBLE = "1"
-MODE_ADVANCED = "2"
-MODE_NAMES = {MODE_ALWAYS: "always", MODE_NIMBLE: "nimble", MODE_ADVANCED: "advanced"}
-MODE_CHARS = {name: char for char, name in MODE_NAMES.items()}
+MODE_TIMER = "1"
+MODE_LEGACY_ADVANCED = "2"  # app constant; never seen on hardware, never sent
+WRITABLE_MODE_CHARS = (MODE_ALWAYS, MODE_TIMER)
+# Derived, user-facing mode names.
+MODE_NAME_ALWAYS = "always"
+MODE_NAME_NIMBLE = "nimble"
+MODE_NAME_ADVANCED = "advanced"
+MODES = (MODE_NAME_ALWAYS, MODE_NAME_NIMBLE, MODE_NAME_ADVANCED)
+# The decompiled app's per-char names. Kept only for callers that map a
+# derived name back to a char (sources/ha-scan/ble_verify.py): "advanced"
+# maps to '2', which build_mode rejects, so such a caller fails safely
+# instead of sending EE0202. New code should use FogMachineState.mode_char.
+MODE_NAMES = {
+    MODE_ALWAYS: MODE_NAME_ALWAYS,
+    MODE_TIMER: MODE_NAME_NIMBLE,
+    MODE_LEGACY_ADVANCED: MODE_NAME_ADVANCED,
+}
+# Nimble's single all-day window (slot 00, 00:00-23:59).
+NIMBLE_WINDOW = (0, 0, 23, 59)
 
 
 class ProtocolError(Exception):
@@ -100,7 +119,8 @@ class FogMachineState:
     power_on: bool | None = None
     running_seconds: int | None = None
     running_hms: tuple[int, int, int] | None = None
-    mode: str | None = None
+    mode: str | None = None  # derived: always / nimble / advanced
+    mode_char: str | None = None  # raw sub-2 char as reported by the device
     weekdays: list[bool] | None = None  # Monday..Sunday
     time_customizable: bool | None = None
     freq_customizable: bool | None = None
@@ -188,9 +208,13 @@ def build_weekday(day_index: int, on: bool) -> bytes:
 
 
 def build_mode(mode_char: str) -> bytes:
-    """Set customization mode (cmd 2): '0' always / '1' nimble / '2' advanced."""
-    if mode_char not in MODE_NAMES:
-        raise ValueError("mode_char must be one of 0/1/2")
+    """Set customization mode (cmd 2): '0' always-spray / '1' timer.
+
+    ``'2'`` is deliberately rejected: the device has only been seen to store
+    0/1 and ``EE0202.`` has never been verified on hardware (issue #7).
+    """
+    if mode_char not in WRITABLE_MODE_CHARS:
+        raise ValueError("mode_char must be '0' (always) or '1' (timer)")
     return build_request(CMD_MODE, mode_char)
 
 
@@ -302,7 +326,43 @@ def parse_query_all(frame: bytes | str) -> FogMachineState:
         data = s[i + 6 : tail]
         _apply_sub(st, sub_id, data)
         i = tail + 1
+    st.mode = derive_mode(st)
     return st
+
+
+def is_nimble_schedule(st: FogMachineState) -> bool:
+    """True if the schedule matches what the OEM app shows as "Nimble".
+
+    Field evidence (issue #7, FG11777): with the device in timer mode, the app
+    shows Nimble exactly when all seven weekdays are on, both the time- and
+    frequency-customizable flags are on, window 00 is enabled 00:00-23:59 and
+    no other window is enabled. Changing any of these makes it "Advanced".
+    Missing data never counts as Nimble.
+    """
+    window0 = st.time_entries.get(0)
+    return (
+        st.weekdays is not None
+        and len(st.weekdays) == 7
+        and all(st.weekdays)
+        and st.time_customizable is True
+        and st.freq_customizable is True
+        and window0 is not None
+        and window0.enabled
+        and (window0.from_h, window0.from_m, window0.to_h, window0.to_m)
+        == NIMBLE_WINDOW
+        and not any(e.enabled for seq, e in st.time_entries.items() if seq != 0)
+    )
+
+
+def derive_mode(st: FogMachineState) -> str | None:
+    """User-facing mode from the raw mode char plus the schedule."""
+    if st.mode_char == MODE_ALWAYS:
+        return MODE_NAME_ALWAYS
+    if st.mode_char == MODE_TIMER:
+        return MODE_NAME_NIMBLE if is_nimble_schedule(st) else MODE_NAME_ADVANCED
+    if st.mode_char == MODE_LEGACY_ADVANCED:
+        return MODE_NAME_ADVANCED
+    return st.mode_char  # unknown char (or None): surface as-is
 
 
 def _apply_sub(st: FogMachineState, sub_id: str, data: str) -> None:
@@ -317,7 +377,7 @@ def _apply_sub(st: FogMachineState, sub_id: str, data: str) -> None:
         elif sub_id == CMD_POWER:  # "1"
             st.power_on = data[0:1] == ON
         elif sub_id == CMD_MODE:  # "2"
-            st.mode = MODE_NAMES.get(data[0:1], data[0:1])
+            st.mode_char = data[0:1]  # mode is derived after all blocks
         elif sub_id == CMD_WEEKDAY:  # "3" 7 chars Mon..Sun
             st.weekdays = [c == ON for c in data[:7]]
         elif sub_id == CMD_TIME_CUSTOMIZABLE:  # "4"
