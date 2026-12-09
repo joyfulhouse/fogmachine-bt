@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-09
+
+### Fixed
+
+- **Connections timing out through a Bluetooth proxy, after which the machine
+  stops advertising until power-cycled**
+  ([#7](https://github.com/joyfulhouse/fogmachine-bt/issues/7)):
+  - The integration now waits until the machine has been advertising
+    continuously for 20 s before connecting. 0.1.9 connected on the very first
+    advertisement after the machine reappeared, which is where the reported
+    link-layer timeouts happened.
+  - After a connection timeout, all connections (polls, switch presses, config
+    writes) pause for 15 minutes so a module that may be wedged isn't hammered.
+    The pause ends early if the machine reappears after being silent for more
+    than 60 s (e.g. it was power-cycled).
+  - Each operation now makes exactly one physical connection attempt. Retries
+    go through the normal poll backoff, and the settle and pause rules above,
+    instead of up to several back-to-back attempts inside the Bluetooth stack.
+- **Mode sensor showed the app's Advanced schedule as Nimble.** The device only
+  reports always vs. timer; Nimble vs. Advanced is now worked out from the
+  schedule (Nimble = every day, all-day window 00:00–23:59, no other windows).
+  The integration no longer sends the unconfirmed `EE0202.` command.
+
 ## [0.1.9] - 2026-11-01
 
 ### Fixed
