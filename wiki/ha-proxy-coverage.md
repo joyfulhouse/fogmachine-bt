@@ -83,6 +83,10 @@ alternative is RF. Fixed in 0.1.9 (`tests/test_reachability.py`).
     possible power-cycle). `coordinator._observe` compares HA's advert
     timestamps across sampler ticks. Missing history alone is not evidence
     of a 60 s silence, nor is a short proxy scan pause while connecting.
+    An advert from before the timeout cannot clear that timeout. Deadlines
+    are per address in HA memory, so a config-entry reload keeps the deadline
+    but does not count unloaded time as silence. They do not survive an HA
+    process restart (`FogMachineCoordinator`, `tests/test_connect_settle.py`).
 - **One physical link attempt per gated operation.** bleak-retry-connector
   4.6.3 retries in two separate ways:
   - timeouts and connect errors, up to `max_attempts` (default 4);
@@ -103,7 +107,8 @@ alternative is RF. Fixed in 0.1.9 (`tests/test_reachability.py`).
   one. It does update the history that `async_last_service_info` returns on
   every advert, so the coordinator samples that. Observed advert times more
   than 15 s apart start a new run. Silences shorter than that are not
-  detected.
+  detected. Older proxy timestamps cannot rewind the run or reset a newer
+  one. After missing history, the next run requires a newer timestamp.
 
 Field evidence for these two: [issue #7](https://github.com/joyfulhouse/fogmachine-bt/issues/7)
 (0.1.9). The ESPHome proxy logged `Connecting`, then ~10 s later

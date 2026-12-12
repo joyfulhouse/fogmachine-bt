@@ -190,7 +190,7 @@ def radio(monkeypatch, clock) -> Radio:  # noqa: ANN001
 
 @pytest.fixture
 async def coord(radio) -> FogMachineCoordinator:  # noqa: ANN001
-    coordinator = FogMachineCoordinator(SimpleNamespace(), FakeEntry(), ADDRESS)
+    coordinator = FogMachineCoordinator(SimpleNamespace(data={}), FakeEntry(), ADDRESS)
 
     async def request_refresh() -> None:
         pass
@@ -242,6 +242,36 @@ async def test_steady_identical_adverts_never_wait_again(coord, radio, clock):
     await coord._async_update_data()
     assert clock.sleeps == []
     assert len(radio.connect_times) == 2
+
+
+@stub_only
+async def test_old_proxy_callback_cannot_break_a_settled_run(coord, radio, clock):
+    advertise_for(coord, radio, clock, 30)
+    older = radio.info()
+    older.time -= 30
+    coord._async_on_advert(older, bluetooth.BluetoothChange.ADVERTISEMENT)
+    clock.on_sleep = radio.advertise_mid_settle
+    await coord._async_update_data()
+    assert clock.sleeps == []
+
+
+@stub_only
+@pytest.mark.parametrize("lag", [0, 11])
+async def test_proxy_replay_cannot_backdate_a_reappearing_run(coord, radio, clock, lag):
+    advertise_for(coord, radio, clock, 30)
+    go_silent_for(coord, radio, clock, FRESH_ADVERTISEMENT_SECONDS + 5)
+    start = clock.now
+    radio.advertise()
+    coord._async_sample()
+    older = radio.info()
+    older.time -= lag
+    radio.last_advert = None
+    coord._async_sample()
+    coord._async_on_advert(older, bluetooth.BluetoothChange.ADVERTISEMENT)
+    clock.now += 1
+    advertise_for(coord, radio, clock, 10)
+    await coord._async_update_data()
+    assert radio.connect_times == [start + 1 + ADVERT_SETTLE_SECONDS]
 
 
 @stub_only
@@ -442,6 +472,67 @@ async def test_missing_history_does_not_bypass_cooldown(coord, radio, clock, gap
     with pytest.raises(UpdateFailed, match="not connecting for another"):
         await coord._async_update_data()
     assert radio.connect_times == []
+
+
+@stub_only
+@pytest.mark.parametrize("sample_during_connect", [False, True])
+async def test_pre_timeout_advert_cannot_cancel_new_cooldown(
+    coord, radio, clock, monkeypatch, sample_during_connect
+):
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+
+    async def timeout(*args, **kwargs):
+        clock.now += FRESH_ADVERTISEMENT_SECONDS + 1
+        radio.advertise()
+        if sample_during_connect:
+            coord._async_sample()
+        clock.now += 1
+        raise _link_timeout()
+
+    monkeypatch.setattr(client_mod, "establish_connection", timeout)
+    with pytest.raises(UpdateFailed, match="timed out"):
+        await coord._async_update_data()
+    coord._async_sample()
+    assert coord._retry_after == clock.now + CONNECT_TIMEOUT_BACKOFF
+    assert coord.config_entry.tasks == []
+
+
+@stub_only
+@pytest.mark.parametrize("downtime", [0, FRESH_ADVERTISEMENT_SECONDS + 5])
+async def test_reload_does_not_bypass_or_extend_cooldown(coord, radio, clock, downtime):
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    radio.connect_errors = [_link_timeout()]
+    with pytest.raises(UpdateFailed, match="timed out"):
+        await coord._async_update_data()
+    deadline = clock.now + CONNECT_TIMEOUT_BACKOFF
+    await coord.async_shutdown()
+    clock.now += downtime
+    reloaded = FogMachineCoordinator(coord.hass, FakeEntry(), ADDRESS)
+    reloaded._async_sample()
+    advertise_for(reloaded, radio, clock, ADVERT_SETTLE_SECONDS)
+    with pytest.raises(UpdateFailed, match="not connecting for another"):
+        await reloaded._async_update_data()
+    assert radio.connect_times == []
+    advertise_for(reloaded, radio, clock, deadline - clock.now)
+    await reloaded._async_update_data()
+    assert radio.connect_times == [deadline]
+
+
+@stub_only
+async def test_reload_can_recover_after_observed_silence(coord, radio, clock):
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    radio.connect_errors = [_link_timeout()]
+    with pytest.raises(UpdateFailed, match="timed out"):
+        await coord._async_update_data()
+    await coord.async_shutdown()
+    clock.now += 30
+    reloaded = FogMachineCoordinator(coord.hass, FakeEntry(), ADDRESS)
+    reloaded.async_request_refresh = coord.async_request_refresh
+    go_silent_for(reloaded, radio, clock, FRESH_ADVERTISEMENT_SECONDS + 1)
+    advertise_for(reloaded, radio, clock, ADVERT_SETTLE_SECONDS)
+    assert len(reloaded.config_entry.tasks) == 1
+    await reloaded._async_update_data()
+    assert radio.connect_times == [clock.now]
 
 
 @stub_only
