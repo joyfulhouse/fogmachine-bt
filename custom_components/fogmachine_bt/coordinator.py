@@ -114,17 +114,25 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         # Set when a connect was refused because the device was silent; its
         # reappearance then triggers an immediate (settled) poll.
         self._awaiting_advert = False
-        # Monotonic deadline before which no connection may be attempted,
-        # set by a link-level connect timeout (issue #7). Enforced by the
-        # connect gate, so polls, switch presses, config writes and queued
-        # operations all observe it.
-        self._retry_after: float | None = None
-        # Keep the newest timestamp across broken runs to measure real silence.
+        # A config-entry reload must not bypass a timeout, but time spent
+        # unloaded isn't evidence of radio silence. Never persist monotonic
+        # times across HA restarts.
+        self._cooldowns: dict[str, float] = hass.data.setdefault(DOMAIN, {})
         self._run_start: float | None = None
         self._last_advert_at: float | None = None
+        if (deadline := self._retry_after) is not None:
+            now = monotonic_time_coarse()
+            if now < deadline:
+                self._last_advert_at = now
+            else:
+                self._cooldowns.pop(self.address)
         # Serialises config writes so a cmd 6/7 partial-delta merge cannot
         # read self.data while another write is in flight (lost update).
         self._config_lock = asyncio.Lock()
+
+    @property
+    def _retry_after(self) -> float | None:
+        return self._cooldowns.get(self.address)
 
     def _last_info(self) -> bluetooth.BluetoothServiceInfoBleak | None:
         return bluetooth.async_last_service_info(
@@ -163,16 +171,21 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             self._run_start = None
             return False
         gap = None if self._last_advert_at is None else info.time - self._last_advert_at
-        if gap is None or gap > 0:
-            self._last_advert_at = info.time
+        if gap is not None and (gap < 0 or (gap == 0 and self._run_start is None)):
+            return False
+        self._last_advert_at = info.time
         if monotonic_time_coarse() - info.time > ADVERT_GAP_SECONDS:
             self._run_start = None
             return False
         if self._run_start is None or gap is None or gap > ADVERT_GAP_SECONDS:
             self._run_start = info.time
 
-        if self._retry_after is not None:
-            if gap is not None and gap > FRESH_ADVERTISEMENT_SECONDS:
+        if (deadline := self._retry_after) is not None:
+            if (
+                gap is not None
+                and gap > FRESH_ADVERTISEMENT_SECONDS
+                and info.time > deadline - CONNECT_TIMEOUT_BACKOFF
+            ):
                 self._async_on_reappeared()
         elif self._awaiting_advert:
             self._async_on_reappeared()
@@ -188,7 +201,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         The recovery poll still settles in the connect gate.
         """
         self._awaiting_advert = False
-        self._retry_after = None
+        self._cooldowns.pop(self.address, None)
         self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
         _LOGGER.debug("%s: advertising again; polling now", self.address)
         self.config_entry.async_create_background_task(
@@ -252,7 +265,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
                         f"{int(self._retry_after - now)}s after a BLE connect "
                         "timeout (power-cycling the machine retries sooner)"
                     )
-                self._retry_after = None
+                self._cooldowns.pop(self.address)
             if not self._observe(self._last_info()):
                 self._awaiting_advert = True
                 raise FogMachineError(
@@ -276,7 +289,9 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     @callback
     def _record_connect_timeout(self) -> None:
         """A link-level connect timed out (any operation): start the cooldown."""
-        self._retry_after = monotonic_time_coarse() + CONNECT_TIMEOUT_BACKOFF
+        self._cooldowns[self.address] = (
+            monotonic_time_coarse() + CONNECT_TIMEOUT_BACKOFF
+        )
         if self.update_interval < timedelta(seconds=CONNECT_TIMEOUT_BACKOFF):
             self.update_interval = timedelta(seconds=CONNECT_TIMEOUT_BACKOFF)
 

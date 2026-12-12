@@ -94,7 +94,7 @@ def _make(monkeypatch, info, client: FakeClient | None = None):  # noqa: ANN001
         bluetooth, "async_last_service_info", lambda *_a, **_k: info, raising=False
     )
     entry = FakeEntry()
-    coordinator = FogMachineCoordinator(SimpleNamespace(), entry, ADDRESS)
+    coordinator = FogMachineCoordinator(SimpleNamespace(data={}), entry, ADDRESS)
     coordinator._client = client or FakeClient()
     coordinator._client.gate = coordinator._async_connect_gate
     refreshes: list[int] = []

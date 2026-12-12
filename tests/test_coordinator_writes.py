@@ -91,7 +91,9 @@ def _make(
 ) -> tuple[FogMachineCoordinator, FakeClient]:
     fake = fake or FakeClient()
     entry = SimpleNamespace(title="FG-test")
-    coordinator = FogMachineCoordinator(SimpleNamespace(), entry, "AA:BB:CC:DD:EE:FF")
+    coordinator = FogMachineCoordinator(
+        SimpleNamespace(data={}), entry, "AA:BB:CC:DD:EE:FF"
+    )
     coordinator._client = fake
     return coordinator, fake
 
