@@ -72,16 +72,17 @@ alternative is RF. Fixed in 0.1.9 (`tests/test_reachability.py`).
   enforces:
   - **Settle** (`ADVERT_SETTLE_SECONDS` = 20 s): the device must have been
     advertising continuously for 20 s. This covers polls, the switch, config
-    writes, HA start and recovery polls.
+    writes, HA start and recovery polls. The latest advert must still be
+    within the 15 s run gap at the end of the wait. A lone cached advert
+    cannot settle just because 20 s elapsed (`tests/test_connect_settle.py`).
   - **Cooldown after a link timeout** (`CONNECT_TIMEOUT_BACKOFF` = 900 s): any
     operation's connect timeout (poll, switch or write; client hook
     `on_connect_timeout`) sets a monotonic retry deadline that every later
     connect observes. It is cleared early only when the device *reappears*
     after being silent for longer than the 60 s freshness window (a
-    power-cycle). That is judged from a sample seeing stale history **or**
-    from a jump of more than 60 s between HA's own advert timestamps, which
-    can fall between two sampler ticks. The proxy pausing its scan while connecting (~20 s) does
-    not count.
+    possible power-cycle). `coordinator._observe` compares HA's advert
+    timestamps across sampler ticks. Missing history alone is not evidence
+    of a 60 s silence, nor is a short proxy scan pause while connecting.
 - **One physical link attempt per gated operation.** bleak-retry-connector
   4.6.3 retries in two separate ways:
   - timeouts and connect errors, up to `max_attempts` (default 4);

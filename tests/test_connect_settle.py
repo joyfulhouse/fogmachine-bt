@@ -111,6 +111,10 @@ class Radio:
     def advertise(self) -> None:
         self.last_advert = self.clock.now
 
+    def advertise_mid_settle(self) -> None:
+        """Simulate a further advert halfway through a full settle wait."""
+        self.last_advert = self.clock.now - ADVERT_SETTLE_SECONDS / 2
+
     def info(self):  # noqa: ANN201
         if self.last_advert is None:
             return None
@@ -220,6 +224,7 @@ def go_silent_for(coord, radio, clock, seconds: float) -> None:  # noqa: ANN001
 @stub_only
 async def test_first_poll_waits_for_settle_before_connecting(coord, radio, clock):
     radio.advertise()  # HA start / first sighting: run just began
+    clock.on_sleep = radio.advertise_mid_settle
     start = clock.now
     await coord._async_update_data()
     assert clock.sleeps == [pytest.approx(ADVERT_SETTLE_SECONDS)]
@@ -244,8 +249,29 @@ async def test_short_gap_restarts_the_run(coord, radio, clock):
     advertise_for(coord, radio, clock, 120)
     go_silent_for(coord, radio, clock, ADVERT_GAP_SECONDS + 1)  # quick replug
     radio.advertise()
+    clock.on_sleep = radio.advertise_mid_settle
     await coord._async_update_data()
     assert clock.sleeps == [pytest.approx(ADVERT_SETTLE_SECONDS)]
+
+
+@stub_only
+@pytest.mark.parametrize("age", [0, FRESH_ADVERTISEMENT_SECONDS - 5])
+async def test_single_advert_never_settles_and_next_run_recovers(
+    coord, radio, clock, age
+):
+    radio.advertise()
+    clock.now += age
+    with pytest.raises(UpdateFailed, match="not currently reachable"):
+        await coord._async_update_data()
+    assert radio.connect_times == []
+    coord._async_sample()
+    assert coord.config_entry.tasks == []
+
+    start = clock.now
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    assert len(coord.config_entry.tasks) == 1
+    await coord._async_update_data()
+    assert radio.connect_times == [start + ADVERT_SETTLE_SECONDS]
 
 
 @stub_only
@@ -288,6 +314,7 @@ async def test_queued_operation_settles_on_a_run_that_started_while_queued(
     radio.advertise()  # power-cycled: first advert of a new run
     coord._async_sample()
     new_run = radio.last_advert
+    clock.on_sleep = radio.advertise_mid_settle
     client._lock.release()
     await switch
     assert radio.connect_times == [pytest.approx(new_run + ADVERT_SETTLE_SECONDS)]
@@ -394,8 +421,27 @@ async def test_reappearance_from_history_alone_clears_cooldown_and_polls(
 
     # The recovery poll still waits out the settle period.
     reappeared = radio.last_advert
+    clock.on_sleep = radio.advertise_mid_settle
     await coord._async_update_data()
     assert radio.connect_times == [pytest.approx(reappeared + ADVERT_SETTLE_SECONDS)]
+
+
+@stub_only
+@pytest.mark.parametrize("gap", [10, FRESH_ADVERTISEMENT_SECONDS])
+async def test_missing_history_does_not_bypass_cooldown(coord, radio, clock, gap):
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    radio.connect_errors = [_link_timeout()]
+    with pytest.raises(UpdateFailed, match="timed out"):
+        await coord._async_update_data()
+    deadline = coord._retry_after
+    radio.last_advert = None
+    go_silent_for(coord, radio, clock, gap)
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    assert coord.config_entry.tasks == []
+    assert coord._retry_after == deadline
+    with pytest.raises(UpdateFailed, match="not connecting for another"):
+        await coord._async_update_data()
+    assert radio.connect_times == []
 
 
 @stub_only
@@ -604,6 +650,7 @@ async def test_reappearance_during_connector_cleanup_cannot_connect_unsettled(
     # The next operation goes through the gate and settles on the new run.
     backend.errors = [BleakError("ESP_GATT_CONN_FAIL_ESTABLISH")]
     new_run = radio.last_advert
+    clock.on_sleep = radio.advertise_mid_settle
     with pytest.raises(HomeAssistantError):
         await coord.async_set_power(True)
     assert backend.attempts[1] == pytest.approx(new_run + ADVERT_SETTLE_SECONDS)
@@ -624,7 +671,8 @@ async def test_reappearance_between_sampler_ticks_clears_cooldown(coord, radio, 
     for tick in range(5, 61, 5):
         clock.now = last + tick
         coord._async_sample()
-    assert not coord._silent  # no tick ever saw stale history
+    assert coord._retry_after is not None
+    assert entry.tasks == []
     clock.now = last + 61
     radio.advertise()  # identical payload: history only, no callback
     clock.now = last + 65

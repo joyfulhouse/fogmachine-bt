@@ -119,12 +119,9 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         # connect gate, so polls, switch presses, config writes and queued
         # operations all observe it.
         self._retry_after: float | None = None
-        # Advertising-run tracking (see _observe): start of the current
-        # uninterrupted run, newest advert time seen, and whether the device
-        # was last observed silent (stale for > FRESH_ADVERTISEMENT_SECONDS).
+        # Keep the newest timestamp across broken runs to measure real silence.
         self._run_start: float | None = None
         self._last_advert_at: float | None = None
-        self._silent = False
         # Serialises config writes so a cmd 6/7 partial-delta merge cannot
         # read self.data while another write is in flight (lost update).
         self._config_lock = asyncio.Lock()
@@ -161,31 +158,23 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     # callbacks and in the connect gate), not by counting callbacks.
 
     def _observe(self, info: bluetooth.BluetoothServiceInfoBleak | None) -> bool:
-        """Update run tracking from the latest advert; return True if fresh.
-
-        A new run starts on the first fresh observation after the device was
-        seen stale, or when consecutive observed advert times are more than
-        ADVERT_GAP_SECONDS apart (observed times are a subsequence of the real
-        advert times, so any real gap that long shows up as a jump at least
-        that long; sampling more often than the gap keeps false jumps out).
-        """
-        if info is None or not self._is_fresh(info):
+        """Return whether the latest advert still belongs to an active run."""
+        if info is None:
             self._run_start = None
-            self._silent = True
             return False
         gap = None if self._last_advert_at is None else info.time - self._last_advert_at
+        if gap is None or gap > 0:
+            self._last_advert_at = info.time
+        if monotonic_time_coarse() - info.time > ADVERT_GAP_SECONDS:
+            self._run_start = None
+            return False
         if self._run_start is None or gap is None or gap > ADVERT_GAP_SECONDS:
             self._run_start = info.time
-        if self._last_advert_at is None or info.time > self._last_advert_at:
-            self._last_advert_at = info.time
-        # Reappearance after real silence: either a sample saw the history go
-        # stale, or HA's own advert timestamps show a gap longer than the
-        # freshness window (which can fall between two sampler ticks).
-        reappeared = self._silent or (
-            gap is not None and gap > FRESH_ADVERTISEMENT_SECONDS
-        )
-        self._silent = False
-        if reappeared:
+
+        if self._retry_after is not None:
+            if gap is not None and gap > FRESH_ADVERTISEMENT_SECONDS:
+                self._async_on_reappeared()
+        elif self._awaiting_advert:
             self._async_on_reappeared()
         return True
 
@@ -193,15 +182,11 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     def _async_on_reappeared(self) -> None:
         """The device advertises again after being silent: recover promptly.
 
-        Only a real silent -> advertising transition (no advert for longer
-        than the freshness window, judged from HA's advert timestamps)
-        counts. That clears a connect-timeout cooldown
-        (a wedged module is silent until power-cycled; the proxy pausing its
-        scan while connecting is much shorter) and triggers a poll, which
-        still waits out ADVERT_SETTLE_SECONDS in the connect gate.
+        Ordinary recovery needs an active run. During cooldown, _observe
+        additionally requires a timestamp gap longer than the freshness
+        window: missing proxy history alone does not prove a power-cycle.
+        The recovery poll still settles in the connect gate.
         """
-        if not (self._awaiting_advert or self._retry_after is not None):
-            return
         self._awaiting_advert = False
         self._retry_after = None
         self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
