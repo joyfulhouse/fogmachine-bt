@@ -134,7 +134,12 @@ async def test_stale_advert_skips_connect_and_arms_recovery(monkeypatch):
 async def test_connect_failure_does_not_arm_recovery(monkeypatch):
     client = FakeClient(error=FogMachineError("ESP_GATT_ERROR status=133"))
     # advertising long enough to be past the connect settle period (issue #7)
-    coordinator, _, _ = _make(monkeypatch, _info(ADVERT_SETTLE_SECONDS + 1), client)
+    info = _info(ADVERT_SETTLE_SECONDS + 1)
+    coordinator, _, _ = _make(monkeypatch, info, client)
+    monkeypatch.setattr(coordinator_mod, "monotonic_time_coarse", lambda: info.time)
+    for _ in range(ADVERT_SETTLE_SECONDS // ADVERT_SAMPLE_SECONDS):
+        coordinator._async_sample()
+        info.time += ADVERT_SAMPLE_SECONDS
     with pytest.raises(UpdateFailed):
         await coordinator._async_update_data()
     assert client.queries == 1
