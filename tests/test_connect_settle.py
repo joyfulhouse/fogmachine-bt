@@ -519,6 +519,23 @@ async def test_reload_does_not_bypass_or_extend_cooldown(coord, radio, clock, do
 
 
 @stub_only
+async def test_reload_after_cooldown_accepts_current_history(coord, radio, clock):
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    radio.connect_errors = [_link_timeout()]
+    with pytest.raises(UpdateFailed, match="timed out"):
+        await coord._async_update_data()
+    await coord.async_shutdown()
+    clock.now += CONNECT_TIMEOUT_BACKOFF
+    radio.advertise()
+    start = clock.now
+    reloaded = FogMachineCoordinator(coord.hass, FakeEntry(), ADDRESS)
+    assert reloaded._retry_after is None
+    clock.on_sleep = radio.advertise_mid_settle
+    await reloaded._async_update_data()
+    assert radio.connect_times == [start + ADVERT_SETTLE_SECONDS]
+
+
+@stub_only
 async def test_reload_can_recover_after_observed_silence(coord, radio, clock):
     advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
     radio.connect_errors = [_link_timeout()]

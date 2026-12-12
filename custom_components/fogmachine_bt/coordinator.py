@@ -119,9 +119,13 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         # times across HA restarts.
         self._cooldowns: dict[str, float] = hass.data.setdefault(DOMAIN, {})
         self._run_start: float | None = None
-        self._last_advert_at: float | None = (
-            monotonic_time_coarse() if self._retry_after is not None else None
-        )
+        self._last_advert_at: float | None = None
+        if (deadline := self._retry_after) is not None:
+            now = monotonic_time_coarse()
+            if now < deadline:
+                self._last_advert_at = now
+            else:
+                self._cooldowns.pop(self.address)
         # Serialises config writes so a cmd 6/7 partial-delta merge cannot
         # read self.data while another write is in flight (lost update).
         self._config_lock = asyncio.Lock()
