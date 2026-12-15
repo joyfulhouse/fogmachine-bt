@@ -7,12 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-14
+
 ### Fixed
 
 - Keep Home Assistant's retry delay separate from the Bluetooth timeout
   cooldown. This fixes a setup error on Home Assistant 2026.12.2 in the
   unreleased reload changes and prevents HA from consuming the Bluetooth
-  deadline when scheduling a refresh.
+  deadline when scheduling a refresh
+  ([#12](https://github.com/joyfulhouse/fogmachine-bt/pull/12)).
+- Require ongoing advertising before connecting. A lone advertisement or
+  an older packet from another proxy can no longer establish a fresh run
+  ([#10](https://github.com/joyfulhouse/fogmachine-bt/pull/10),
+  [#11](https://github.com/joyfulhouse/fogmachine-bt/pull/11)).
+- Preserve the 15-minute timeout cooldown across missing proxy history
+  and integration reloads within the same Home Assistant process. Early
+  recovery needs an advertisement after the timeout and a gap of more
+  than 60 seconds between observations. Thanks to @kobbybest for the logs
+  and examples in [#7](https://github.com/joyfulhouse/fogmachine-bt/issues/7).
+  Physical proxy reliability still needs field confirmation.
 
 ## [0.1.10] - 2026-12-09
 
