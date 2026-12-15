@@ -419,6 +419,22 @@ async def test_other_connect_failures_do_not_start_cooldown(coord, radio, clock)
 
 
 @stub_only
+async def test_ha_retry_delay_is_independent_of_ble_cooldown(coord, radio, clock):
+    advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
+    coord._retry_after = 5
+    radio.connect_errors = [_link_timeout()]
+    with pytest.raises(UpdateFailed, match="timed out"):
+        await coord._async_update_data()
+    assert coord._retry_after == 5
+
+    # HA consumes its delay when scheduling the next refresh.
+    coord._retry_after = None
+    with pytest.raises(UpdateFailed, match="not connecting for another"):
+        await coord._async_update_data()
+    assert radio.connect_times == []
+
+
+@stub_only
 async def test_cooldown_expires(coord, radio, clock):
     advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
     radio.connect_errors = [_link_timeout()]
@@ -446,7 +462,7 @@ async def test_reappearance_from_history_alone_clears_cooldown_and_polls(
     radio.advertise()  # power-cycled
     coord._async_sample()
     assert len(entry.tasks) == 1
-    assert coord._retry_after is None
+    assert coord._ble_cooldown_until is None
     assert coord.update_interval == timedelta(seconds=DEFAULT_SCAN_INTERVAL)
 
     # The recovery poll still waits out the settle period.
@@ -463,12 +479,12 @@ async def test_missing_history_does_not_bypass_cooldown(coord, radio, clock, gap
     radio.connect_errors = [_link_timeout()]
     with pytest.raises(UpdateFailed, match="timed out"):
         await coord._async_update_data()
-    deadline = coord._retry_after
+    deadline = coord._ble_cooldown_until
     radio.last_advert = None
     go_silent_for(coord, radio, clock, gap)
     advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS)
     assert coord.config_entry.tasks == []
-    assert coord._retry_after == deadline
+    assert coord._ble_cooldown_until == deadline
     with pytest.raises(UpdateFailed, match="not connecting for another"):
         await coord._async_update_data()
     assert radio.connect_times == []
@@ -493,7 +509,7 @@ async def test_pre_timeout_advert_cannot_cancel_new_cooldown(
     with pytest.raises(UpdateFailed, match="timed out"):
         await coord._async_update_data()
     coord._async_sample()
-    assert coord._retry_after == clock.now + CONNECT_TIMEOUT_BACKOFF
+    assert coord._ble_cooldown_until == clock.now + CONNECT_TIMEOUT_BACKOFF
     assert coord.config_entry.tasks == []
 
 
@@ -529,7 +545,7 @@ async def test_reload_after_cooldown_accepts_current_history(coord, radio, clock
     radio.advertise()
     start = clock.now
     reloaded = FogMachineCoordinator(coord.hass, FakeEntry(), ADDRESS)
-    assert reloaded._retry_after is None
+    assert reloaded._ble_cooldown_until is None
     clock.on_sleep = radio.advertise_mid_settle
     await reloaded._async_update_data()
     assert radio.connect_times == [start + ADVERT_SETTLE_SECONDS]
@@ -563,7 +579,7 @@ async def test_proxy_scan_pause_does_not_clear_cooldown(coord, radio, clock):
     go_silent_for(coord, radio, clock, 20)
     advertise_for(coord, radio, clock, 60)
     assert coord.config_entry.tasks == []
-    assert coord._retry_after is not None
+    assert coord._ble_cooldown_until is not None
 
 
 @stub_only
@@ -779,11 +795,11 @@ async def test_reappearance_between_sampler_ticks_clears_cooldown(coord, radio, 
     for tick in range(5, 61, 5):
         clock.now = last + tick
         coord._async_sample()
-    assert coord._retry_after is not None
+    assert coord._ble_cooldown_until is not None
     assert entry.tasks == []
     clock.now = last + 61
     radio.advertise()  # identical payload: history only, no callback
     clock.now = last + 65
     coord._async_sample()
     assert len(entry.tasks) == 1
-    assert coord._retry_after is None
+    assert coord._ble_cooldown_until is None

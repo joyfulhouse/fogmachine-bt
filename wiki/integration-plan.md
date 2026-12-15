@@ -95,6 +95,13 @@ Given marginal RF ([ha-proxy-coverage](ha-proxy-coverage.md)):
 
 ### Setup must not block on BLE (verified — issue #3)
 
+Home Assistant 2026.12.2 writes `_retry_after` in
+`DataUpdateCoordinator.__init__` and consumes it as a relative delay when
+scheduling a refresh. A read-only property with this name prevents setup.
+Keep the per-address monotonic deadline in `FogMachineCoordinator._ble_cooldown_until`
+separate so the scheduler cannot clear it (see
+`test_ha_retry_delay_is_independent_of_ble_cooldown` in `tests/test_connect_settle.py`).
+
 `async_setup_entry` registers the platforms and starts the first query-all
 poll as a **background task** (`entry.async_create_background_task`); it must
 never `await` a BLE round-trip. Reason: on "Configure", HA awaits setup inside
