@@ -120,7 +120,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         self._cooldowns: dict[str, float] = hass.data.setdefault(DOMAIN, {})
         self._run_start: float | None = None
         self._last_advert_at: float | None = None
-        if (deadline := self._retry_after) is not None:
+        if (deadline := self._ble_cooldown_until) is not None:
             now = monotonic_time_coarse()
             if now < deadline:
                 self._last_advert_at = now
@@ -131,7 +131,8 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         self._config_lock = asyncio.Lock()
 
     @property
-    def _retry_after(self) -> float | None:
+    def _ble_cooldown_until(self) -> float | None:
+        """Monotonic BLE deadline, separate from HA's one-shot retry delay."""
         return self._cooldowns.get(self.address)
 
     def _last_info(self) -> bluetooth.BluetoothServiceInfoBleak | None:
@@ -180,7 +181,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         if self._run_start is None or gap is None or gap > ADVERT_GAP_SECONDS:
             self._run_start = info.time
 
-        if (deadline := self._retry_after) is not None:
+        if (deadline := self._ble_cooldown_until) is not None:
             if (
                 gap is not None
                 and gap > FRESH_ADVERTISEMENT_SECONDS
@@ -258,11 +259,11 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         """
         for _ in range(SETTLE_MAX_ROUNDS):
             now = monotonic_time_coarse()
-            if self._retry_after is not None:
-                if now < self._retry_after:
+            if (deadline := self._ble_cooldown_until) is not None:
+                if now < deadline:
                     raise FogMachineCooldownError(
                         f"{self.address}: not connecting for another "
-                        f"{int(self._retry_after - now)}s after a BLE connect "
+                        f"{int(deadline - now)}s after a BLE connect "
                         "timeout (power-cycling the machine retries sooner)"
                     )
                 self._cooldowns.pop(self.address)
@@ -302,8 +303,8 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     def _on_failure(self) -> None:
         self._failures += 1
         backoff = min(DEFAULT_SCAN_INTERVAL * 2**self._failures, MAX_BACKOFF_INTERVAL)
-        if self._retry_after is not None:
-            backoff = max(backoff, self._retry_after - monotonic_time_coarse())
+        if (deadline := self._ble_cooldown_until) is not None:
+            backoff = max(backoff, deadline - monotonic_time_coarse())
         self.update_interval = timedelta(seconds=backoff)
 
     async def _async_update_data(self) -> FogMachineState:

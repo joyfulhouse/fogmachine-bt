@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep Home Assistant's retry delay separate from the Bluetooth timeout
+  cooldown. This fixes a setup error on Home Assistant 2026.12.2 in the
+  unreleased reload changes and prevents HA from consuming the Bluetooth
+  deadline when scheduling a refresh.
+
 ## [0.1.10] - 2026-12-09
 
 ### Fixed

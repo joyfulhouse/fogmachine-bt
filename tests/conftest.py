@@ -145,6 +145,8 @@ def _install_homeassistant_stubs() -> None:
             self.name = name
             self.update_interval = update_interval
             self.config_entry = config_entry
+            # HA owns this one-shot retry delay and writes it during setup.
+            self._retry_after: float | None = None
             self.data = None
 
         def async_set_updated_data(self, data) -> None:
