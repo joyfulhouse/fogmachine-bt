@@ -503,6 +503,11 @@ def test_scanner_names_lose_esphome_mac_suffix():
     )
     assert h.scrub_name(f"hci0 ({PROXY_MAC})") == "hci0 (**REDACTED**)"
     assert h.scrub_name("kitchen-proxy") == "kitchen-proxy"
+    # Proxy names inside library errors are masked too (re-review finding).
+    err = BleakError("esp32-bluetooth-proxy-a1b2c3: Disconnected during connect")
+    assert "a1b2c3" not in h.describe_error(err)
+    uuid = "0000ffe1-0000-1000-8000-00805f9b34fb"
+    assert h.scrub(uuid) == uuid  # UUID segments are not MAC suffixes
 
 
 async def test_diagnostics_before_first_poll_skip_live_dump(hass, radio, clock):

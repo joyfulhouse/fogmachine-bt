@@ -41,13 +41,14 @@ STAGE_COMMAND = "command"
 _MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
 REDACTED_MAC = "**REDACTED**"
 # ESPHome's name_add_mac_suffix appends the last three MAC bytes as six
-# lowercase hex digits (e.g. "esp32-bluetooth-proxy-a1b2c3").
-_MAC_SUFFIX_RE = re.compile(r"(?<=-)[0-9a-f]{6}$")
+# lowercase hex digits (e.g. "esp32-bluetooth-proxy-a1b2c3"). Proxy names
+# also appear inside library error messages, so errors are masked too.
+_MAC_SUFFIX_RE = re.compile(r"(?<=-)[0-9a-f]{6}\b")
 
 
 def scrub(text: str) -> str:
-    """Remove Bluetooth/MAC addresses and cap the length."""
-    text = _MAC_RE.sub(REDACTED_MAC, text)
+    """Remove MAC addresses and ESPHome MAC name suffixes; cap the length."""
+    text = _MAC_SUFFIX_RE.sub("xxxxxx", _MAC_RE.sub(REDACTED_MAC, text))
     if len(text) > MAX_ERROR_CHARS:
         text = text[: MAX_ERROR_CHARS - 3] + "..."
     return text
@@ -55,7 +56,7 @@ def scrub(text: str) -> str:
 
 def scrub_name(name: str) -> str:
     """Scrub a scanner/proxy name: full MACs and an ESPHome MAC suffix."""
-    return _MAC_SUFFIX_RE.sub("xxxxxx", scrub(name))
+    return scrub(name)
 
 
 def describe_error(err: BaseException) -> str:
