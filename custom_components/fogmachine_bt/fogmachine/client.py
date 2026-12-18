@@ -10,15 +10,16 @@ import asyncio
 import contextlib
 import functools
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
+from . import history as h
 from . import protocol as p
 
 _LOGGER = logging.getLogger(__name__)
@@ -123,6 +124,8 @@ class FogMachineBLEClient:
         *,
         connect_gate: Callable[[], Awaitable[None]] | None = None,
         on_connect_timeout: Callable[[], None] | None = None,
+        history: h.ConnectionHistory | None = None,
+        link_info: Callable[[], dict[str, Any] | None] | None = None,
     ) -> None:
         self._device_getter = device_getter
         self._name = name
@@ -132,6 +135,12 @@ class FogMachineBLEClient:
         # Called whenever a connection attempt times out at the link layer,
         # whichever operation (poll, switch, config write) made it.
         self._on_connect_timeout = on_connect_timeout
+        # Diagnostics only: every high-level operation is recorded here, and
+        # link_info describes the advertisement a connection is based on
+        # (which proxy/adapter heard it, RSSI). Neither affects behaviour.
+        self.history = history if history is not None else h.ConnectionHistory()
+        self._attempt: h.Attempt | None = None
+        self._link_info = link_info
         self._client: BleakClientWithServiceCache | None = None
         self._lock = asyncio.Lock()  # serialise commands (single-central device)
         self._connect_lock = asyncio.Lock()
@@ -148,7 +157,45 @@ class FogMachineBLEClient:
     def is_connected(self) -> bool:
         return self._client is not None and self._client.is_connected
 
+    @contextlib.asynccontextmanager
+    async def _operation(self, name: str) -> AsyncIterator[h.Attempt]:
+        """Record one high-level operation in :attr:`history`."""
+        attempt = self.history.begin(name)
+        self._attempt = attempt
+        try:
+            yield attempt
+        except BaseException as err:
+            self._attempt = None
+            outcome = None
+            if isinstance(err, FogMachineCooldownError):
+                outcome = h.OUTCOME_COOLDOWN
+            elif isinstance(err, FogMachineConnectTimeoutError):
+                outcome = h.OUTCOME_CONNECT_TIMEOUT
+            self.history.finish(attempt, err, outcome)
+            raise
+        self._attempt = None
+        self.history.finish(attempt)
+
+    def _describe_link(self) -> dict[str, Any] | None:
+        if self._link_info is None:
+            return None
+        try:
+            return self._link_info()
+        except Exception as err:  # noqa: BLE001 - diagnostics must never break a connect
+            return {"error": h.describe_error(err)}
+
     async def _ensure_connected(self) -> BleakClientWithServiceCache:
+        # The operation being recorded (set by _operation while the command
+        # lock is held, so it is never another operation's).
+        attempt = self._attempt
+        client = await self._ensure_connected_inner(attempt)
+        if attempt is not None:
+            attempt.stage = h.STAGE_COMMAND
+        return client
+
+    async def _ensure_connected_inner(
+        self, attempt: h.Attempt | None
+    ) -> BleakClientWithServiceCache:
         if self.is_connected:
             return self._client  # type: ignore[return-value]
         async with self._connect_lock:
@@ -162,6 +209,8 @@ class FogMachineBLEClient:
                     f"{self._name}: no BLE device available (out of range?)"
                 )
             _LOGGER.debug("%s: connecting to %s", self._name, device.address)
+            if attempt is not None:
+                attempt.begin_connect(self._describe_link())
             try:
                 client = await establish_connection(
                     _single_attempt_class(BleakClientWithServiceCache),
@@ -175,6 +224,8 @@ class FogMachineBLEClient:
                 self._raise_connect_error(suppressed.first_error or suppressed)
             except (BleakError, TimeoutError) as err:
                 self._raise_connect_error(err)
+            if attempt is not None:
+                attempt.connected()
             # From here on the device is connected and has stopped advertising
             # (single-central HM-10). Any failure before `return` must drop the
             # link, otherwise the leaked connection keeps the machine invisible
@@ -294,8 +345,9 @@ class FogMachineBLEClient:
         expect_response: bool,
         timeout: float,
         disconnect_after: bool = False,
+        operation: str = "command",
     ) -> str:
-        async with self._lock:
+        async with self._lock, self._operation(operation):
             try:
                 client = await self._ensure_connected()
                 return await self._txn(client, request, expect_response, timeout)
@@ -315,7 +367,11 @@ class FogMachineBLEClient:
     ) -> p.FogMachineState:
         """Read all device state (read-only). Disconnects after by default."""
         frame = await self._send(
-            p.build_query_all(), True, timeout, disconnect_after=disconnect_after
+            p.build_query_all(),
+            True,
+            timeout,
+            disconnect_after=disconnect_after,
+            operation="poll",
         )
         return p.parse_query_all(frame)
 
@@ -326,7 +382,11 @@ class FogMachineBLEClient:
         disconnect_after: bool = True,
     ) -> None:
         frame = await self._send(
-            p.build_power(on), True, timeout, disconnect_after=disconnect_after
+            p.build_power(on),
+            True,
+            timeout,
+            disconnect_after=disconnect_after,
+            operation="power",
         )
         _cmd, rc, _payload = p.parse_simple_response(frame)
         if rc != p.RC_OK:
@@ -340,7 +400,11 @@ class FogMachineBLEClient:
     ) -> p.FogMachineState:
         """Push the device clock (production first-query form) and return state."""
         frame = await self._send(
-            p.build_first_query(now), True, timeout, disconnect_after=disconnect_after
+            p.build_first_query(now),
+            True,
+            timeout,
+            disconnect_after=disconnect_after,
+            operation="clock_sync",
         )
         return p.parse_query_all(frame)
 
@@ -362,7 +426,7 @@ class FogMachineBLEClient:
         writes that silently fail surface as errors. Disconnects when done
         (weak-link policy, see ``_send``).
         """
-        async with self._lock:
+        async with self._lock, self._operation(f"config: {describe}"):
             try:
                 client = await self._ensure_connected()
                 frame = await self._txn(client, request, True, timeout)
@@ -482,7 +546,11 @@ class FogMachineBLEClient:
             timeout,
         )
 
-    async def async_explore(self, timeout: float = DEFAULT_COMMAND_TIMEOUT) -> dict:
+    async def async_explore(
+        self,
+        timeout: float = DEFAULT_COMMAND_TIMEOUT,
+        skip_reason: Callable[[], str | None] | None = None,
+    ) -> dict:
         """Dump everything the device exposes over BLE, for diagnostics.
 
         Enumerates every GATT service + characteristic, reads every readable
@@ -491,6 +559,14 @@ class FogMachineBLEClient:
         low-water status on a characteristic the app does not read).
         """
         async with self._lock:
+            # Checked once no other operation can run, so a dump queued
+            # behind one that fails does not connect anyway.
+            if skip_reason is not None and (reason := skip_reason()) is not None:
+                return {"skipped": reason}
+            return await self._explore_locked(timeout)
+
+    async def _explore_locked(self, timeout: float) -> dict:
+        async with self._operation("diagnostics_dump"):
             client = await self._ensure_connected()
             try:
                 services: list[dict] = []

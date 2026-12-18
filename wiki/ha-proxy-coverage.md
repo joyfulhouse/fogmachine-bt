@@ -126,6 +126,25 @@ This makes a weak link *behave well*; it cannot make a very weak link *fast or
 certain*. Expect polls to succeed intermittently at low RSSI, and time-based
 sensors (e.g. running time) to update on a coarser cadence.
 
+- **Connection diagnostics** (`fogmachine/history.py`, `diagnostics.py`).
+  Every operation (poll, switch, config write, diagnostics dump) is recorded
+  in a bounded per-address history in HA memory. Each record holds the UTC
+  start time, outcome, failing stage (gate / connect / setup / command),
+  duration, the time spent in `establish_connection` and the advertisement
+  it was based on: scanner name, RSSI and age. The history survives an entry
+  reload but not an HA restart. The diagnostics download exposes it together
+  with retry/backoff, cooldown, run-tracking state, the scanners currently
+  hearing the device and library versions. All of this is passive. The live
+  GATT dump runs only while polling is healthy and the latest BLE operation
+  of any kind succeeded, re-checked under the client's command lock. Scanner
+  names are scrubbed of MACs and of ESPHome's default six-hex MAC suffix.
+  A link timeout also raises a
+  non-persistent Repairs issue that points to the download and clears on the
+  next successful poll (`tests/test_connection_diagnostics.py`).
+  ESPHome proxy firmware versions are not included: ESPHome registers proxies
+  in the device registry by network MAC, not by the Bluetooth source address,
+  so there is no public mapping.
+
 ## Improving reliability
 
 1. **Put a Bluetooth proxy near the machine.** A proxy with line-of-sight and

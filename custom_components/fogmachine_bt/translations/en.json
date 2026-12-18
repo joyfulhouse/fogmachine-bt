@@ -39,5 +39,11 @@
         }
       }
     }
+  },
+  "issues": {
+    "connect_timeout": {
+      "title": "{name}: Bluetooth connection timed out",
+      "description": "Home Assistant could not establish a Bluetooth link to {name}. Connections to it are paused for {minutes} minutes so a possibly stuck Bluetooth module is not retried repeatedly. Power-cycling the machine lets it retry sooner.\n\nTo help find the cause, download diagnostics now: **Settings → Devices & services → FogMachine BT → ⋮ → Download diagnostics**, and attach the file to the GitHub issue. It lists recent connection attempts with timestamps, which Bluetooth proxy or adapter was used, signal strength, retry state and versions. Addresses are removed.\n\nThis message clears after the next successful poll."
+    }
   }
 }

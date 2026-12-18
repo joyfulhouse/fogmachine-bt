@@ -62,6 +62,7 @@ def _install_homeassistant_stubs() -> None:
         TIME = "time"
 
     const.Platform = Platform
+    const.__version__ = "0.0.0-stub"
 
     core = _register("homeassistant.core")
 
@@ -123,6 +124,57 @@ def _install_homeassistant_stubs() -> None:
         return lambda: None
 
     event.async_track_time_interval = async_track_time_interval
+
+    issue_registry = _register("homeassistant.helpers.issue_registry")
+
+    class IssueSeverity(enum.StrEnum):
+        WARNING = "warning"
+        ERROR = "error"
+
+    # Tests inspect created/deleted issues through this dict.
+    issue_registry.issues = {}
+
+    def async_create_issue(hass, domain, issue_id, **kwargs):
+        issue_registry.issues[(domain, issue_id)] = kwargs
+
+    def async_delete_issue(hass, domain, issue_id):
+        issue_registry.issues.pop((domain, issue_id), None)
+
+    issue_registry.IssueSeverity = IssueSeverity
+    issue_registry.async_create_issue = async_create_issue
+    issue_registry.async_delete_issue = async_delete_issue
+
+    diagnostics = _register("homeassistant.components.diagnostics")
+
+    def async_redact_data(data, to_redact):
+        if isinstance(data, dict):
+            return {
+                k: "**REDACTED**" if k in to_redact else async_redact_data(v, to_redact)
+                for k, v in data.items()
+            }
+        if isinstance(data, list):
+            return [async_redact_data(v, to_redact) for v in data]
+        return data
+
+    diagnostics.async_redact_data = async_redact_data
+
+    loader = _register("homeassistant.loader")
+
+    async def async_get_integration(hass, domain):
+        import json
+        import pathlib
+
+        manifest = (
+            pathlib.Path(__file__).parent.parent
+            / "custom_components"
+            / domain
+            / "manifest.json"
+        )
+        return types.SimpleNamespace(
+            version=json.loads(manifest.read_text())["version"]
+        )
+
+    loader.async_get_integration = async_get_integration
     update_coordinator = _register("homeassistant.helpers.update_coordinator")
 
     class UpdateFailed(HomeAssistantError):
@@ -148,6 +200,7 @@ def _install_homeassistant_stubs() -> None:
             # HA owns this one-shot retry delay and writes it during setup.
             self._retry_after: float | None = None
             self.data = None
+            self.last_update_success = True
 
         def async_set_updated_data(self, data) -> None:
             self.data = data
@@ -165,6 +218,9 @@ def _install_homeassistant_stubs() -> None:
     ha.const = const
     ha.core = core
     ha.config_entries = config_entries
+    ha.loader = loader
+    helpers.issue_registry = issue_registry
+    components.diagnostics = diagnostics
     ha.components = components
     components.bluetooth = bluetooth
     ha.helpers = helpers
