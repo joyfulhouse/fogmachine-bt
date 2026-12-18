@@ -190,6 +190,30 @@ async def test_garbled_config_ack_raises_home_assistant_error(coord, replies):
     assert coord.history.last_failure.operation.startswith("config: weekday")
 
 
+async def test_valid_ack_then_garbled_read_back_raises_home_assistant_error(
+    coord, replies
+):
+    # Review finding: the verified-write read-back is a parse site too.
+    ack = f"{p.HEADER}{p.PHASE_RESPONSE}{p.CMD_WEEKDAY}{p.RC_OK}{p.END}"
+    replies[p.build_weekday(0, True).decode()] = ack
+    replies["EE000."] = GARBLED
+    with pytest.raises(HomeAssistantError, match="malformed"):
+        await coord.async_set_weekday(0, True)
+    failure = coord.history.last_failure
+    assert failure.operation.startswith("config: weekday")
+    assert failure.outcome == h.OUTCOME_COMMAND_ERROR
+
+
+async def test_power_rejected_by_device_is_recorded_as_failure(coord, replies):
+    rejected = f"{p.HEADER}{p.PHASE_RESPONSE}{p.CMD_POWER}{p.RC_FAIL}{p.END}"
+    replies["EE0100."] = rejected
+    with pytest.raises(HomeAssistantError, match="rejected"):
+        await coord.async_set_power(True)
+    assert coord.history.last_failure.operation == "power"
+    assert coord.history.last_failure.outcome == h.OUTCOME_COMMAND_ERROR
+    assert coord.history.last_success is None
+
+
 async def test_client_wraps_protocol_error_and_keeps_cause(monkeypatch):
     gatt = FakeGatt({"EE000.": GARBLED})
 

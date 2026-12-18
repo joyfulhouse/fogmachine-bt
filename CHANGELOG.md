@@ -13,10 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed poll: the poll interval backs off and the last state is held through
   brief dropouts, as for other Bluetooth failures. Before, Home Assistant
   logged it as an unexpected error with a traceback, entities went
-  unavailable at once and polling did not back off. The power switch and
-  schedule settings now report such a reply as a normal Home Assistant error,
-  and connection diagnostics record it as a `command_error` instead of a
-  success.
+  unavailable at once and polling did not back off. The power switch now
+  reports such a reply as a normal Home Assistant error, and connection
+  diagnostics record it, and a power command the machine rejects, as a
+  `command_error` instead of a success.
 
 ## [0.1.12] - 2026-12-18
 
