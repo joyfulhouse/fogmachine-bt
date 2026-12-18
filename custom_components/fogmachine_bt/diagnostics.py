@@ -13,8 +13,9 @@ hand-collected, time-aligned debug logs for connection problems (issue #7).
 When polling is healthy the file also includes a live BLE dump (every GATT
 service/characteristic, readable values and the raw query-all response) for
 discovering data the OEM app never surfaces. That dump needs a connection, so
-it is skipped after a failure or during the timeout cooldown: an extra connect
-to a module that may be stuck could make things worse.
+it is skipped before the first poll, during the timeout cooldown, and whenever
+the latest poll or the latest BLE operation of any kind failed: an extra
+connect to a module that may be stuck could make things worse.
 """
 
 from __future__ import annotations
@@ -89,14 +90,19 @@ async def async_get_config_entry_diagnostics(
         "state": asdict(coordinator.data) if coordinator.data is not None else None,
         "connection": connection,
     }
-    if (reason := coordinator.live_dump_skip_reason()) is not None:
+    reason = coordinator.live_dump_skip_reason()
+    if reason is None:
+        try:
+            dump = await coordinator.async_explore()
+        except Exception as err:  # noqa: BLE001
+            data["ble_dump_error"] = describe_error(err)
+        else:
+            reason = dump.get("skipped")
+            if reason is None:
+                data["ble_dump"] = dump
+    if reason is not None:
         data["ble_dump_skipped"] = (
             f"{reason}; not opening an extra BLE connection. Download "
             "diagnostics again after a successful poll for the live dump."
         )
-        return async_redact_data(data, TO_REDACT)
-    try:
-        data["ble_dump"] = await coordinator.async_explore()
-    except Exception as err:  # noqa: BLE001
-        data["ble_dump_error"] = describe_error(err)
     return async_redact_data(data, TO_REDACT)

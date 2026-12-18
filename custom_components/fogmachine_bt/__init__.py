@@ -10,6 +10,7 @@ from homeassistant.helpers import issue_registry as ir
 
 from .const import DOMAIN
 from .coordinator import (
+    HISTORY_DATA_KEY,
     FogMachineConfigEntry,
     FogMachineCoordinator,
     connect_timeout_issue_id,
@@ -58,6 +59,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: FogMachineConfigEntry) 
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: FogMachineConfigEntry) -> None:
-    """Drop the device's Repairs issue when the entry is deleted."""
+    """Drop the device's Repairs issue and connection history on deletion."""
     if entry.unique_id is not None:
         ir.async_delete_issue(hass, DOMAIN, connect_timeout_issue_id(entry.unique_id))
+        hass.data.get(HISTORY_DATA_KEY, {}).pop(entry.unique_id, None)

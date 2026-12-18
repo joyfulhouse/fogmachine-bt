@@ -546,7 +546,11 @@ class FogMachineBLEClient:
             timeout,
         )
 
-    async def async_explore(self, timeout: float = DEFAULT_COMMAND_TIMEOUT) -> dict:
+    async def async_explore(
+        self,
+        timeout: float = DEFAULT_COMMAND_TIMEOUT,
+        skip_reason: Callable[[], str | None] | None = None,
+    ) -> dict:
         """Dump everything the device exposes over BLE, for diagnostics.
 
         Enumerates every GATT service + characteristic, reads every readable
@@ -554,7 +558,15 @@ class FogMachineBLEClient:
         Useful for discovering data the OEM app never surfaces (e.g. a water /
         low-water status on a characteristic the app does not read).
         """
-        async with self._lock, self._operation("diagnostics_dump"):
+        async with self._lock:
+            # Checked once no other operation can run, so a dump queued
+            # behind one that fails does not connect anyway.
+            if skip_reason is not None and (reason := skip_reason()) is not None:
+                return {"skipped": reason}
+            return await self._explore_locked(timeout)
+
+    async def _explore_locked(self, timeout: float) -> dict:
+        async with self._operation("diagnostics_dump"):
             client = await self._ensure_connected()
             try:
                 services: list[dict] = []

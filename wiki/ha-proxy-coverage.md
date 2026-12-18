@@ -134,8 +134,11 @@ sensors (e.g. running time) to update on a coarser cadence.
   it was based on: scanner name, RSSI and age. The history survives an entry
   reload but not an HA restart. The diagnostics download exposes it together
   with retry/backoff, cooldown, run-tracking state, the scanners currently
-  hearing the device and library versions. All of this is passive; the live
-  GATT dump runs only while polling is healthy. A link timeout also raises a
+  hearing the device and library versions. All of this is passive. The live
+  GATT dump runs only while polling is healthy and the latest BLE operation
+  of any kind succeeded, re-checked under the client's command lock. Scanner
+  names are scrubbed of MACs and of ESPHome's default six-hex MAC suffix.
+  A link timeout also raises a
   non-persistent Repairs issue that points to the download and clears on the
   next successful poll (`tests/test_connection_diagnostics.py`).
   ESPHome proxy firmware versions are not included: ESPHome registers proxies

@@ -42,7 +42,13 @@ from .fogmachine.client import (
     FogMachineCooldownError,
     FogMachineError,
 )
-from .fogmachine.history import ConnectionHistory, describe_error, scrub, utc_iso
+from .fogmachine.history import (
+    OUTCOME_OK,
+    ConnectionHistory,
+    describe_error,
+    scrub_name,
+    utc_iso,
+)
 from .fogmachine.protocol import (
     MODE_NAME_ADVANCED,
     MODE_NAME_ALWAYS,
@@ -596,7 +602,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             return None
         name = getattr(by_source(self.hass, source), "name", None)
         # Local adapters are named "hciN (<MAC>)".
-        return scrub(name) if isinstance(name, str) else None
+        return scrub_name(name) if isinstance(name, str) else None
 
     def _scanners_hearing_device(self) -> list[dict[str, Any]]:
         """Every connectable scanner/proxy that currently has the device."""
@@ -611,7 +617,7 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             name = getattr(scanner, "name", None)
             result.append(
                 {
-                    "scanner": scrub(name) if isinstance(name, str) else None,
+                    "scanner": scrub_name(name) if isinstance(name, str) else None,
                     "source": getattr(scanner, "source", None),
                     "connectable": getattr(scanner, "connectable", None),
                     "type": type(scanner).__name__,
@@ -666,7 +672,11 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         """Why diagnostics should not open a BLE connection right now.
 
         The live dump is an extra connection. After a failure the module may
-        be wedged (issue #7), so only dump while polling is healthy.
+        be wedged (issue #7), so only dump while polling is healthy and the
+        most recent BLE operation of any kind (poll, switch, config write,
+        earlier dump) succeeded. The client re-checks this under its command
+        lock, so a dump queued behind an operation that then fails is
+        skipped too.
         """
         deadline = self._ble_cooldown_until
         if deadline is not None and deadline > monotonic_time_coarse():
@@ -677,11 +687,24 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             return "no poll has completed yet"
         if self._last_poll.get("error"):
             return "last poll failed"
+        if self.history.attempts:
+            latest = self.history.attempts[-1]
+            if latest.outcome is None:
+                return f"a BLE operation ({latest.operation}) is in progress"
+            if latest.outcome != OUTCOME_OK:
+                return (
+                    f"the last BLE operation ({latest.operation}) ended with "
+                    f"{latest.outcome}"
+                )
         return None
 
     async def async_explore(self) -> dict:
-        """Return a full BLE dump of the device (for diagnostics)."""
-        return await self._client.async_explore()
+        """Return a full BLE dump of the device (for diagnostics).
+
+        Returns ``{"skipped": reason}`` without connecting when
+        :meth:`live_dump_skip_reason` refuses, checked under the client lock.
+        """
+        return await self._client.async_explore(skip_reason=self.live_dump_skip_reason)
 
     async def async_shutdown(self) -> None:
         await super().async_shutdown()

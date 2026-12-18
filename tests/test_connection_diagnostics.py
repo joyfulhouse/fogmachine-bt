@@ -12,12 +12,15 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import re
 from types import SimpleNamespace
 
 import pytest
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakError
 from bleak_retry_connector import BleakNotFoundError
 from homeassistant.components import bluetooth
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
@@ -30,6 +33,7 @@ from custom_components.fogmachine_bt.const import (
     DOMAIN,
 )
 from custom_components.fogmachine_bt.coordinator import (
+    HISTORY_DATA_KEY,
     FogMachineCoordinator,
     connect_timeout_issue_id,
 )
@@ -44,6 +48,7 @@ ADDRESS = "AA:BB:CC:DD:EE:FF"
 PROXY_MAC = "11:22:33:44:55:66"
 QUERY_REPLY = "EE1000000031,EE10011,EE10020,."
 _real_sleep = asyncio.sleep
+MAC_RE = re.compile(r"(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}")
 
 
 def _real_ha_installed() -> bool:
@@ -87,8 +92,8 @@ class FakeGatt:
         self.is_connected = True
         self.silent = silent
         self._notify = None
-        char = SimpleNamespace(properties=["write-without-response", "notify"])
-        self.services = SimpleNamespace(get_characteristic=lambda _uuid: char)
+        self.services = FakeServices()
+        self.reads = 0
 
     async def start_notify(self, _uuid, callback) -> None:  # noqa: ANN001
         self._notify = callback
@@ -100,8 +105,32 @@ class FakeGatt:
         reply = {"EE0c0.": "EE1c0.", "EE000.": QUERY_REPLY}[request]
         self._notify(None, bytearray(reply.encode()))
 
+    async def read_gatt_char(self, _char) -> bytes:  # noqa: ANN001
+        self.reads += 1
+        return b"FG"
+
     async def disconnect(self) -> None:
         self.is_connected = False
+
+
+class FakeServices:
+    """Iterable GATT service collection with the FFE1 characteristic."""
+
+    def __init__(self) -> None:
+        self.char = SimpleNamespace(
+            uuid="0000ffe1-0000-1000-8000-00805f9b34fb",
+            handle=3,
+            properties=["read", "write-without-response", "notify"],
+        )
+
+    def get_characteristic(self, _uuid):  # noqa: ANN001, ANN201
+        return self.char
+
+    def __iter__(self):  # noqa: ANN204
+        svc = SimpleNamespace(
+            uuid="0000ffe0-0000-1000-8000-00805f9b34fb", characteristics=[self.char]
+        )
+        return iter([svc])
 
 
 class Radio:
@@ -110,6 +139,7 @@ class Radio:
         self.last_advert: float | None = None
         self.connects = 0
         self.errors: list[BaseException] = []
+        self.hold: asyncio.Event | None = None  # block the next connect
 
     def info(self):  # noqa: ANN201
         if self.last_advert is None:
@@ -123,6 +153,9 @@ class Radio:
 
     async def establish(self, *_a, **_k):  # noqa: ANN002, ANN003
         self.connects += 1
+        if self.hold is not None:
+            hold, self.hold = self.hold, None
+            await hold.wait()
         if self.errors:
             raise self.errors.pop(0)
         return FakeGatt()
@@ -402,27 +435,74 @@ async def test_diagnostics_after_failure_skip_live_dump_and_redact(
     assert "bleak-retry-connector" in versions["libraries"]
 
     dumped = json.dumps(data, default=str)
-    assert ADDRESS not in dumped
-    assert PROXY_MAC not in dumped
+    assert not MAC_RE.search(dumped), MAC_RE.search(dumped)
 
 
 async def test_diagnostics_when_healthy_include_live_dump(hass, radio, clock):
     coord = _coordinator(hass)
     _advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS + 1)
     await coord._async_update_data()
+    assert radio.connects == 1
 
-    dumps: list[int] = []
-
-    async def explore() -> dict:
-        dumps.append(1)
-        return {"services": [], "query_all_raw": QUERY_REPLY}
-
-    coord.async_explore = explore
-    data = await _diagnostics(hass, coord)
-    assert dumps == [1]
+    data = await _diagnostics(hass, coord)  # real client dump over fake GATT
+    assert radio.connects == 2
     assert data["ble_dump"]["query_all_raw"] == QUERY_REPLY
+    chars = data["ble_dump"]["services"][0]["characteristics"]
+    assert chars[0]["value_hex"] == b"FG".hex()
     assert "ble_dump_skipped" not in data
     assert data["connection"]["history"]["last_success"]["operation"] == "poll"
+    assert coord.history.attempts[-1].operation == "diagnostics_dump"
+    assert coord.history.attempts[-1].outcome == h.OUTCOME_OK
+
+
+async def test_failed_switch_press_makes_diagnostics_skip_live_dump(hass, radio, clock):
+    # Review finding: a failure outside polling (switch, config write) must
+    # also stop the download from connecting.
+    coord = _coordinator(hass)
+    _advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS + 1)
+    await coord._async_update_data()
+    radio.errors.append(BleakError("ESP_GATT_CONN_FAIL_ESTABLISH status=133"))
+    with pytest.raises(HomeAssistantError):
+        await coord.async_set_power(True)
+    assert coord._failures == 0  # poll-only state unchanged by the switch
+    connects = radio.connects
+
+    data = await _diagnostics(hass, coord)
+    assert radio.connects == connects
+    assert "ble_dump" not in data
+    assert "power" in data["ble_dump_skipped"]
+    assert "connect_error" in data["ble_dump_skipped"]
+
+
+async def test_dump_queued_behind_failing_poll_does_not_connect(hass, radio, clock):
+    # Review finding: the skip check is repeated under the client lock.
+    coord = _coordinator(hass)
+    _advertise_for(coord, radio, clock, ADVERT_SETTLE_SECONDS + 1)
+    await coord._async_update_data()
+    assert coord.live_dump_skip_reason() is None
+
+    hold = radio.hold = asyncio.Event()
+    radio.errors.append(BleakError("status=133"))
+    poll = asyncio.create_task(coord._async_update_data())
+    await _real_sleep(0)
+    assert coord.live_dump_skip_reason() is not None  # poll in progress
+    dump = asyncio.create_task(coord.async_explore())  # queued on the lock
+    await _real_sleep(0)
+    hold.set()
+    with pytest.raises(UpdateFailed):
+        await poll
+    assert coord._failures == 1
+    result = await dump
+    assert radio.connects == 2  # first poll + failing poll; no dump connect
+    assert result == {"skipped": "last 1 poll(s) failed"}
+
+
+def test_scanner_names_lose_esphome_mac_suffix():
+    assert h.scrub_name("esp32-bluetooth-proxy-a1b2c3") == (
+        "esp32-bluetooth-proxy-xxxxxx"
+    )
+    assert h.scrub_name(f"hci0 ({PROXY_MAC})") == "hci0 (**REDACTED**)"
+    assert h.scrub_name("kitchen-proxy") == "kitchen-proxy"
 
 
 async def test_diagnostics_before_first_poll_skip_live_dump(hass, radio, clock):
@@ -432,7 +512,10 @@ async def test_diagnostics_before_first_poll_skip_live_dump(hass, radio, clock):
     assert radio.connects == 0
 
 
-async def test_remove_entry_deletes_repair_issue(hass):
+async def test_remove_entry_deletes_repair_issue_and_history(hass, radio):
+    coord = _coordinator(hass)
     ir.issues[(DOMAIN, connect_timeout_issue_id(ADDRESS))] = {}
     await async_remove_entry(hass, FakeEntry())
     assert ir.issues == {}
+    assert ADDRESS not in hass.data[HISTORY_DATA_KEY]
+    assert _coordinator(hass).history is not coord.history
