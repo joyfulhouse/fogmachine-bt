@@ -147,6 +147,22 @@ entities:
   proxy is the most effective fix. See
   [`wiki/ha-proxy-coverage.md`](wiki/ha-proxy-coverage.md).
 
+**Connections time out or the machine stops responding**
+- Right after a failure, download diagnostics: **Settings → Devices & services →
+  FogMachine BT → ⋮ → Download diagnostics**, and attach the file to your GitHub
+  issue. Its `connection` section lists the last 20 connection attempts with UTC
+  timestamps, the result and failing stage of each, which Bluetooth proxy or
+  adapter heard the machine and at what RSSI, the last success and failure,
+  the current retry interval and timeout pause, and the Home Assistant,
+  integration and Bluetooth library versions. Device and proxy addresses are
+  removed.
+- After a connection timeout the integration pauses connections for 15 minutes
+  and shows a **Repairs** notice. The notice clears after the next successful
+  poll.
+- Diagnostics include a live BLE dump only while polling is healthy. After a
+  failure that dump is skipped so downloading diagnostics never adds another
+  connection attempt.
+
 **Debug logging:**
 
 ```yaml

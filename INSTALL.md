@@ -38,6 +38,10 @@ Integration**, search **FogMachine BT**, and pick the `FG…` device.
 - **Not discovered / unavailable:** confirm a proxy hears it — run
   `sources/ha-scan/ble_scan.py` (`FILTER=FG SCAN_SECONDS=60`). RSSI weaker than
   about −85 dBm makes connections unreliable; add a closer proxy.
+- **Connection timeouts:** right after a failure, download diagnostics
+  (Settings → Devices & services → FogMachine BT → ⋮ → Download diagnostics) and
+  attach the file to your issue. It records recent connection attempts, the
+  proxy/adapter and RSSI, retry state and versions, with addresses removed.
 - **Debug logs:**
 
   ```yaml

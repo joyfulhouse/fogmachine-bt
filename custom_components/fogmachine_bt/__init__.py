@@ -6,9 +6,14 @@ import logging
 
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import issue_registry as ir
 
 from .const import DOMAIN
-from .coordinator import FogMachineConfigEntry, FogMachineCoordinator
+from .coordinator import (
+    FogMachineConfigEntry,
+    FogMachineCoordinator,
+    connect_timeout_issue_id,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -50,3 +55,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: FogMachineConfigEntry) 
     if unload_ok:
         await entry.runtime_data.async_shutdown()
     return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: FogMachineConfigEntry) -> None:
+    """Drop the device's Repairs issue when the entry is deleted."""
+    if entry.unique_id is not None:
+        ir.async_delete_issue(hass, DOMAIN, connect_timeout_issue_id(entry.unique_id))

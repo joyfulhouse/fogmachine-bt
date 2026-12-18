@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable
 from datetime import datetime, timedelta
+from typing import Any
 
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakError
@@ -14,6 +15,7 @@ from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -40,6 +42,7 @@ from .fogmachine.client import (
     FogMachineCooldownError,
     FogMachineError,
 )
+from .fogmachine.history import ConnectionHistory, describe_error, scrub, utc_iso
 from .fogmachine.protocol import (
     MODE_NAME_ADVANCED,
     MODE_NAME_ALWAYS,
@@ -54,6 +57,16 @@ from .fogmachine.protocol import (
 _LOGGER = logging.getLogger(__name__)
 
 type FogMachineConfigEntry = ConfigEntry[FogMachineCoordinator]
+
+# hass.data key for per-address connection histories. Kept outside the entry
+# so a reload does not wipe the record of the failure that prompted it.
+HISTORY_DATA_KEY = f"{DOMAIN}_history"
+ISSUE_CONNECT_TIMEOUT = "connect_timeout"
+
+
+def connect_timeout_issue_id(address: str) -> str:
+    """Repairs issue ID for a device's connect-timeout cooldown."""
+    return f"{ISSUE_CONNECT_TIMEOUT}_{address.replace(':', '').lower()}"
 
 
 # --- validation helpers (single choke point for config writes) --------------- #
@@ -104,11 +117,20 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             config_entry=entry,
         )
         self.address = address
+        histories: dict[str, ConnectionHistory] = hass.data.setdefault(
+            HISTORY_DATA_KEY, {}
+        )
+        self.history = histories.setdefault(address, ConnectionHistory())
+        # Outcome of the most recent poll as HA saw it (includes parse errors
+        # that happen after the BLE operation itself succeeded).
+        self._last_poll: dict[str, Any] | None = None
         self._client = FogMachineBLEClient(
             self._get_device,
             entry.title or address,
             connect_gate=self._async_connect_gate,
             on_connect_timeout=self._record_connect_timeout,
+            history=self.history,
+            link_info=self._link_info,
         )
         self._failures = 0
         # Set when a connect was refused because the device was silent; its
@@ -295,10 +317,41 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
         )
         if self.update_interval < timedelta(seconds=CONNECT_TIMEOUT_BACKOFF):
             self.update_interval = timedelta(seconds=CONNECT_TIMEOUT_BACKOFF)
+        self._async_raise_connect_timeout_issue()
+
+    @callback
+    def _async_raise_connect_timeout_issue(self) -> None:
+        """Point the user at diagnostics while the timeout cooldown runs.
+
+        Runs inside the client's connect error path, so a Repairs failure
+        is logged and never replaces the connect error.
+        """
+        try:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                connect_timeout_issue_id(self.address),
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key=ISSUE_CONNECT_TIMEOUT,
+                translation_placeholders={
+                    "name": self.config_entry.title or self.address,
+                    "minutes": str(CONNECT_TIMEOUT_BACKOFF // 60),
+                },
+            )
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("%s: could not create Repairs issue", self.address)
 
     def _on_success(self) -> None:
         self._failures = 0
         self.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
+        try:
+            ir.async_delete_issue(
+                self.hass, DOMAIN, connect_timeout_issue_id(self.address)
+            )
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("%s: could not clear Repairs issue", self.address)
 
     def _on_failure(self) -> None:
         self._failures += 1
@@ -310,9 +363,10 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
     async def _async_update_data(self) -> FogMachineState:
         try:
             data = await self._client.async_query()
-            self._on_success()
-            return data
-        except (FogMachineError, BleakError) as err:
+        except Exception as err:
+            self._last_poll = {"at": utc_iso(), "error": describe_error(err)}
+            if not isinstance(err, FogMachineError | BleakError):
+                raise
             self._on_failure()
             # Ride out brief dropouts on a marginal link: keep the last-known
             # state (entities stay available) until failures pile up.
@@ -325,6 +379,9 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
                 )
                 return self.data
             raise UpdateFailed(str(err)) from err
+        self._last_poll = {"at": utc_iso(), "error": None}
+        self._on_success()
+        return data
 
     async def async_set_power(self, on: bool) -> None:
         """Turn the fogger on/off and reflect the new state optimistically.
@@ -518,6 +575,109 @@ class FogMachineCoordinator(DataUpdateCoordinator[FogMachineState]):
             await self._async_write_config(
                 self._client.async_set_freq_customizable(enabled)
             )
+
+    # -- diagnostics (read-only; never connects) ---------------------------- #
+    def _link_info(self) -> dict[str, Any] | None:
+        """Describe the latest advertisement: which proxy/adapter, RSSI, age."""
+        info = self._last_info()
+        if info is None:
+            return None
+        source = getattr(info, "source", None)
+        return {
+            "scanner": self._scanner_name(source),
+            "source": source,
+            "rssi": getattr(info, "rssi", None),
+            "advert_age_s": round(monotonic_time_coarse() - info.time, 1),
+        }
+
+    def _scanner_name(self, source: str | None) -> str | None:
+        by_source = getattr(bluetooth, "async_scanner_by_source", None)
+        if source is None or by_source is None:
+            return None
+        name = getattr(by_source(self.hass, source), "name", None)
+        # Local adapters are named "hciN (<MAC>)".
+        return scrub(name) if isinstance(name, str) else None
+
+    def _scanners_hearing_device(self) -> list[dict[str, Any]]:
+        """Every connectable scanner/proxy that currently has the device."""
+        devices_by_address = getattr(
+            bluetooth, "async_scanner_devices_by_address", None
+        )
+        if devices_by_address is None:
+            return []
+        result = []
+        for dev in devices_by_address(self.hass, self.address, connectable=True):
+            scanner = dev.scanner
+            name = getattr(scanner, "name", None)
+            result.append(
+                {
+                    "scanner": scrub(name) if isinstance(name, str) else None,
+                    "source": getattr(scanner, "source", None),
+                    "connectable": getattr(scanner, "connectable", None),
+                    "type": type(scanner).__name__,
+                    "rssi": getattr(dev.advertisement, "rssi", None),
+                }
+            )
+        return result
+
+    def connection_diagnostics(self) -> dict[str, Any]:
+        """Connection/retry state for the diagnostics download (issue #7).
+
+        Passive: reads HA's Bluetooth state and the recorded history only.
+        Timestamps are UTC so they can be lined up with HA and proxy logs.
+        """
+        now = monotonic_time_coarse()
+        deadline = self._ble_cooldown_until
+        cooldown_left = (
+            round(deadline - now) if deadline is not None and deadline > now else 0
+        )
+        try:
+            scanners = self._scanners_hearing_device()
+        except Exception as err:  # noqa: BLE001 - diagnostics best effort
+            scanners = [{"error": describe_error(err)}]
+        try:
+            link = self._link_info()
+        except Exception as err:  # noqa: BLE001
+            link = {"error": describe_error(err)}
+        return {
+            "generated_at": utc_iso(),
+            "last_poll": self._last_poll,
+            "consecutive_poll_failures": self._failures,
+            "failures_before_unavailable": FAILURES_BEFORE_UNAVAILABLE,
+            "next_poll_interval_s": self.update_interval.total_seconds()
+            if self.update_interval
+            else None,
+            "timeout_cooldown_remaining_s": cooldown_left,
+            "timeout_cooldown_s": CONNECT_TIMEOUT_BACKOFF,
+            "waiting_for_advertisement": self._awaiting_advert,
+            "advertising": {
+                "latest": link,
+                "current_run_s": round(now - self._run_start, 1)
+                if self._run_start is not None
+                else None,
+                "settle_required_s": ADVERT_SETTLE_SECONDS,
+                "fresh_window_s": FRESH_ADVERTISEMENT_SECONDS,
+            },
+            "scanners_hearing_device": scanners,
+            "history": self.history.as_dict(),
+        }
+
+    def live_dump_skip_reason(self) -> str | None:
+        """Why diagnostics should not open a BLE connection right now.
+
+        The live dump is an extra connection. After a failure the module may
+        be wedged (issue #7), so only dump while polling is healthy.
+        """
+        deadline = self._ble_cooldown_until
+        if deadline is not None and deadline > monotonic_time_coarse():
+            return "connect-timeout cooldown active"
+        if self._failures:
+            return f"last {self._failures} poll(s) failed"
+        if self._last_poll is None:
+            return "no poll has completed yet"
+        if self._last_poll.get("error"):
+            return "last poll failed"
+        return None
 
     async def async_explore(self) -> dict:
         """Return a full BLE dump of the device (for diagnostics)."""

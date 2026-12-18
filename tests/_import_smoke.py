@@ -18,12 +18,14 @@ print("homeassistant", ha_const.__version__)
 MODULES = [
     "custom_components.fogmachine_bt.const",
     "custom_components.fogmachine_bt.fogmachine.protocol",
+    "custom_components.fogmachine_bt.fogmachine.history",
     "custom_components.fogmachine_bt.fogmachine.client",
     "custom_components.fogmachine_bt.coordinator",
     "custom_components.fogmachine_bt.entity",
     "custom_components.fogmachine_bt.config_flow",
     "custom_components.fogmachine_bt.switch",
     "custom_components.fogmachine_bt.sensor",
+    "custom_components.fogmachine_bt.diagnostics",
     "custom_components.fogmachine_bt",
 ]
 
