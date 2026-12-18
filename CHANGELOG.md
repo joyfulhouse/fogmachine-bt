@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-18
+
 ### Fixed
 
 - A garbled or truncated reply from the machine now counts as an ordinary
@@ -16,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unavailable at once and polling did not back off. The power switch now
   reports such a reply as a normal Home Assistant error, and connection
   diagnostics record it, and a power command the machine rejects, as a
-  `command_error` instead of a success.
+  `command_error` instead of a success
+  ([#16](https://github.com/joyfulhouse/fogmachine-bt/pull/16)).
 
 ## [0.1.12] - 2026-12-18
 
