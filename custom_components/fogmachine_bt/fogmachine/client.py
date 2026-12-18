@@ -55,6 +55,15 @@ class FogMachineConnectTimeoutError(FogMachineError):
     """
 
 
+class FogMachineProtocolError(FogMachineError):
+    """The device answered with a frame that could not be parsed.
+
+    A marginal link can deliver a garbled or truncated frame. It is an
+    ordinary failed operation (the coordinator backs off and holds the last
+    state), not an unexpected error.
+    """
+
+
 class _RetrySuppressedError(Exception):
     """Raised by the one-shot client on a 2nd connect() within one operation.
 
@@ -305,6 +314,17 @@ class FogMachineBLEClient:
             self._buffer = bytearray()
             self._response.set_result(frame)
 
+    def _parse(self, parse: Callable[[str], Any], frame: str) -> Any:
+        """Parse ``frame``; a :class:`protocol.ProtocolError` becomes a
+        :class:`FogMachineProtocolError` so callers handle it like any other
+        failed operation."""
+        try:
+            return parse(frame)
+        except p.ProtocolError as err:
+            raise FogMachineProtocolError(
+                f"{self._name}: malformed response from device: {err}"
+            ) from err
+
     # -- command core ----------------------------------------------------- #
     async def _txn(
         self,
@@ -346,11 +366,15 @@ class FogMachineBLEClient:
         timeout: float,
         disconnect_after: bool = False,
         operation: str = "command",
-    ) -> str:
+        parse: Callable[[str], Any] | None = None,
+    ) -> Any:
+        """Run one transaction; ``parse`` runs inside the recorded operation,
+        so a malformed reply is recorded (and raised) as its failure."""
         async with self._lock, self._operation(operation):
             try:
                 client = await self._ensure_connected()
-                return await self._txn(client, request, expect_response, timeout)
+                frame = await self._txn(client, request, expect_response, timeout)
+                return frame if parse is None else self._parse(parse, frame)
             finally:
                 # On a weak single-proxy link we release the connection slot after
                 # every operation so the device resumes advertising and stays
@@ -366,14 +390,14 @@ class FogMachineBLEClient:
         disconnect_after: bool = True,
     ) -> p.FogMachineState:
         """Read all device state (read-only). Disconnects after by default."""
-        frame = await self._send(
+        return await self._send(
             p.build_query_all(),
             True,
             timeout,
             disconnect_after=disconnect_after,
             operation="poll",
+            parse=p.parse_query_all,
         )
-        return p.parse_query_all(frame)
 
     async def async_set_power(
         self,
@@ -381,16 +405,20 @@ class FogMachineBLEClient:
         timeout: float = DEFAULT_COMMAND_TIMEOUT,
         disconnect_after: bool = True,
     ) -> None:
-        frame = await self._send(
+
+        def check_ack(frame: str) -> None:
+            _cmd, rc, _payload = p.parse_simple_response(frame)
+            if rc != p.RC_OK:
+                raise FogMachineError(f"{self._name}: power command rejected (rc={rc})")
+
+        await self._send(
             p.build_power(on),
             True,
             timeout,
             disconnect_after=disconnect_after,
             operation="power",
+            parse=check_ack,
         )
-        _cmd, rc, _payload = p.parse_simple_response(frame)
-        if rc != p.RC_OK:
-            raise FogMachineError(f"{self._name}: power command rejected (rc={rc})")
 
     async def async_sync_clock(
         self,
@@ -399,14 +427,14 @@ class FogMachineBLEClient:
         disconnect_after: bool = True,
     ) -> p.FogMachineState:
         """Push the device clock (production first-query form) and return state."""
-        frame = await self._send(
+        return await self._send(
             p.build_first_query(now),
             True,
             timeout,
             disconnect_after=disconnect_after,
             operation="clock_sync",
+            parse=p.parse_query_all,
         )
-        return p.parse_query_all(frame)
 
     # -- verified config writes ------------------------------------------- #
     async def _write_verified(
@@ -430,7 +458,7 @@ class FogMachineBLEClient:
             try:
                 client = await self._ensure_connected()
                 frame = await self._txn(client, request, True, timeout)
-                cmd, rc, _payload = p.parse_simple_response(frame)
+                cmd, rc, _payload = self._parse(p.parse_simple_response, frame)
                 # The ack must be for the command we sent: a stale/foreign ack
                 # with rc OK must not false-pass (even if a later read-back
                 # coincidentally matches the intent).
@@ -448,8 +476,9 @@ class FogMachineBLEClient:
                 for attempt in range(2):
                     if attempt:
                         await asyncio.sleep(VERIFY_RETRY_DELAY)
-                    state = p.parse_query_all(
-                        await self._txn(client, p.build_query_all(), True, timeout)
+                    state = self._parse(
+                        p.parse_query_all,
+                        await self._txn(client, p.build_query_all(), True, timeout),
                     )
                     if verify(state):
                         return state

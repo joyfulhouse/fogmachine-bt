@@ -126,6 +126,12 @@ This makes a weak link *behave well*; it cannot make a very weak link *fast or
 certain*. Expect polls to succeed intermittently at low RSSI, and time-based
 sensors (e.g. running time) to update on a coarser cadence.
 
+- **A malformed frame is a failed operation.** `protocol.parse_*` raise
+  `ProtocolError` on a garbled or truncated frame. The client parses inside the
+  recorded operation and re-raises it as `FogMachineProtocolError` (a
+  `FogMachineError`), so polls back off and hold the last state, and the
+  switch and config writes raise `HomeAssistantError`
+  (`tests/test_protocol_error_handling.py`).
 - **Connection diagnostics** (`fogmachine/history.py`, `diagnostics.py`).
   Every operation (poll, switch, config write, diagnostics dump) is recorded
   in a bounded per-address history in HA memory. Each record holds the UTC
