@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-18
+
 ### Added
 
 - **Connection diagnostics for proxy problems**
@@ -17,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and failure, the retry interval and timeout pause, and the scanners
   hearing the machine. A `versions` section covers Home Assistant, the
   integration and the Bluetooth libraries. Device and proxy addresses are
-  removed.
+  removed ([#14](https://github.com/joyfulhouse/fogmachine-bt/pull/14)).
 - A **Repairs** notice appears after a Bluetooth connection timeout, while
   connections are paused, and asks for that download. It clears after the
   next successful poll.
@@ -25,9 +27,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Downloading diagnostics no longer opens a Bluetooth connection after a
-  failure, during the timeout pause or before the first poll. The live BLE
-  dump is included only while polling is healthy. Connection behaviour is
-  otherwise unchanged.
+  failed poll, switch press or config write, during the timeout pause, while
+  another Bluetooth operation is running, or before the first poll. The live
+  BLE dump is included only while polling is healthy. Connection behaviour is
+  otherwise unchanged. Physical proxy reliability still needs field
+  confirmation.
 
 ## [0.1.11] - 2026-12-14
 
