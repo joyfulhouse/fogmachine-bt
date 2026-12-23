@@ -132,6 +132,14 @@ sensors (e.g. running time) to update on a coarser cadence.
   `FogMachineError`), so polls back off and hold the last state, and the
   switch and config writes raise `HomeAssistantError`
   (`tests/test_protocol_error_handling.py`).
+- **A proxy timeout on an open link is a failed operation too.** bleak-esphome
+  (read in 2.13.1 and 4.1.0, `api_error_as_bleak_error`) raises a bare
+  `TimeoutError`, not a `BleakError`, when the proxy does not answer a GATT
+  write, notify subscription or disconnect in time. `_operation` re-raises it
+  as `FogMachineError`. `disconnect()` only logs it, because the command's
+  result is already known by then. Neither starts the connect-timeout
+  cooldown. ⚠️ unverified on hardware: found by reading the libraries and
+  tested with a simulated link (`tests/test_gatt_timeouts.py`).
 - **Connection diagnostics** (`fogmachine/history.py`, `diagnostics.py`).
   Every operation (poll, switch, config write, diagnostics dump) is recorded
   in a bounded per-address history in HA memory. Each record holds the UTC

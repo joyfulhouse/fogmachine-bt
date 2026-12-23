@@ -7,7 +7,7 @@ ESPHome BLE proxies.
 
 > Read [SCHEMA](SCHEMA.md) first if you're going to edit the wiki.
 
-## Effort status (2026-08-24)
+## Effort status (2026-12-23)
 
 | Workstream | State |
 |---|---|
@@ -20,6 +20,7 @@ ESPHome BLE proxies.
 | Live verification of set-writes (cmd 2–7) | 🧰 tooling ready, ⚠️ awaiting human-run gate — probe `sources/ha-scan/ble_verify.py` + checklist [live-verify](live-verify.md). No set-write has been sent to a live unit yet; control entities stay blocked until this passes. |
 | Unavailable after restart (issue #5: silent device, slow recovery) | ✅ fixed 0.1.9: fresh-advert gate, advert-triggered recovery, no leaked GATT link; see [ha-proxy-coverage](ha-proxy-coverage.md#integration-design-for-weak-links) |
 | Proxy timeout (issue #7) | 0.1.10 added settling and cooldown. Follow-up offline coverage includes lone adverts, missing or reordered history, delayed observations and entry reloads; ⚠️ [field confirmation pending](ha-proxy-coverage.md#integration-design-for-weak-links). |
+| Proxy stalls on an open link (slow disconnect or GATT write) | ✅ fixed 0.1.14, simulated link only; see [ha-proxy-coverage](ha-proxy-coverage.md#integration-design-for-weak-links) |
 | Non-blocking setup (issue #3: setup cancelled on Configure) | ✅ fixed 0.1.8 — first poll runs in background; see [integration-plan](integration-plan.md#setup-must-not-block-on-ble-verified--issue-3) |
 
 ## The 30-second summary

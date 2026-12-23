@@ -37,7 +37,7 @@ engineered from the OEM Android app and is documented in
 
 ## Prerequisites
 
-- Home Assistant 2024.8.0 or newer
+- Home Assistant 2025.3.0 or newer
 - [HACS](https://hacs.xyz) installed (recommended for installation)
 - A **connectable** Bluetooth path to the machine: a local adapter or an active
   ESPHome BLE proxy within range (see

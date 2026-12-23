@@ -168,7 +168,14 @@ class FogMachineBLEClient:
 
     @contextlib.asynccontextmanager
     async def _operation(self, name: str) -> AsyncIterator[h.Attempt]:
-        """Record one high-level operation in :attr:`history`."""
+        """Record one high-level operation in :attr:`history`.
+
+        A bare ``TimeoutError`` leaves as :class:`FogMachineError`. ESPHome's
+        client raises it (not a ``BleakError``) when the proxy does not answer
+        a GATT write or notify subscription in time. Link-level connect
+        timeouts never get here as one: ``_raise_connect_error`` has already
+        classified them.
+        """
         attempt = self.history.begin(name)
         self._attempt = attempt
         try:
@@ -181,6 +188,10 @@ class FogMachineBLEClient:
             elif isinstance(err, FogMachineConnectTimeoutError):
                 outcome = h.OUTCOME_CONNECT_TIMEOUT
             self.history.finish(attempt, err, outcome)
+            if isinstance(err, TimeoutError):
+                raise FogMachineError(
+                    f"{self._name}: Bluetooth operation timed out: {err}"
+                ) from err
             raise
         self._attempt = None
         self.history.finish(attempt)
@@ -298,8 +309,11 @@ class FogMachineBLEClient:
         if client is not None:
             try:
                 await client.disconnect()
-            except BleakError as err:  # pragma: no cover - best effort
-                _LOGGER.debug("%s: error on disconnect: %s", self._name, err)
+            except (BleakError, TimeoutError) as err:
+                # Best effort. This runs after the command's result is known
+                # (often in a ``finally``), so raising here would turn an
+                # acknowledged power command or a good poll into a failure.
+                _LOGGER.debug("%s: error on disconnect: %r", self._name, err)
 
     # -- notification reassembly ----------------------------------------- #
     def _on_notify(self, _char: BleakGATTCharacteristic, data: bytearray) -> None:

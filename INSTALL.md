@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Home Assistant 2024.8.0 or newer.
+- Home Assistant 2025.3.0 or newer.
 - A **connectable** Bluetooth path to the machine: a local adapter or an
   **ESPHome BLE proxy** (`active`) within range. FG-series units are weak
   transmitters — put a proxy near the machine. See

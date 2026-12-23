@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.14] - 2026-12-23
+
+### Fixed
+
+- The power switch no longer shows the wrong state when an ESPHome Bluetooth
+  proxy is slow to close the connection. If the machine had already
+  acknowledged the command and only the disconnect timed out, Home Assistant
+  reported an error and the switch kept its old state until the next poll, so
+  it could show off while the machine was running. A successful poll
+  followed by a slow disconnect was discarded in the same way.
+- A proxy that does not answer a Bluetooth write or notification request in
+  time now counts as an ordinary failed operation: polls back off and hold the
+  last state through brief dropouts, and the power switch reports a normal
+  Home Assistant error. Before, entities went unavailable at once and polling
+  did not back off.
+
+### Changed
+
+- The minimum Home Assistant version is now stated correctly as 2025.3.0.
+  Earlier versions were listed as supported, but the switch and sensors could
+  not load on them.
+
 ## [0.1.13] - 2026-12-18
 
 ### Fixed
