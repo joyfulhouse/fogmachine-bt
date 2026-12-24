@@ -118,9 +118,32 @@ advertising until it was power-cycled. 0.1.9's advert-triggered recovery
 connected on the **first** advert after power-up. In the same report, a direct
 ESPHome `ble_client` with an hourly poll and short post-connect delays worked
 reliably. ⚠️ unverified: that the settle period alone prevents the timeout.
-That needs a field test. Every proxy connect was also logged "without cache"
-(full GATT discovery each poll, ~8.7 s even when it succeeded). That is an
-open follow-up.
+That needs a field test.
+
+**Which radio parameters a proxy connect uses (issue #7).** ESPHome picks them
+from the request type before it opens the link (`BLEClientBase::connect()`,
+read in 2025.10.4; same constants in 2026.12.0):
+
+| Path | Interval | Supervision timeout |
+|---|---|---|
+| Proxy, "v3 without cache" | 7.5 ms (BLE minimum) | 10 s |
+| Proxy, "v3 with cache" | 8.75–11.25 ms | 8 s |
+| Direct `ble_client` | ESP-IDF defaults (12.5–15 ms per ESPHome's source comment) | ESP-IDF default |
+
+- A connect is "without cache" only until one succeeds. bleak-esphome keeps
+  the service cache in memory per proxy connection, so an HA restart or a
+  proxy reconnect empties it, and a failed connect never fills it. Checked by
+  running the 0.1.9 and 0.1.14 clients through the real HA 2026.12.3 Bluetooth
+  libraries with a simulated proxy and machine: polls after the first success
+  were cached on both versions. An earlier note here said every poll was
+  uncached; that was wrong.
+- The integration cannot choose the interval: the proxy API only allows
+  changing parameters on an open link.
+- ⚠️ unverified hypothesis: this module does not tolerate the 7.5 ms interval.
+  It fits the reporter's link drop ~10.4 s after `Connecting` and the direct
+  `ble_client` working, but the two setups also differ in other ways (poll
+  rate, firmware). Proxy logs of one failed uncached connect and one cached
+  connect would test it.
 
 This makes a weak link *behave well*; it cannot make a very weak link *fast or
 certain*. Expect polls to succeed intermittently at low RSSI, and time-based
