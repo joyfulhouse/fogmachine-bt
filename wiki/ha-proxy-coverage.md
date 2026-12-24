@@ -126,24 +126,33 @@ read in 2025.10.4; same constants in 2026.12.0):
 
 | Path | Interval | Supervision timeout |
 |---|---|---|
-| Proxy, "v3 without cache" | 7.5 ms (BLE minimum) | 10 s |
+| Proxy, "v3 without cache" | 7.5 ms (BLE minimum) until service discovery ends, then as below | 10 s |
 | Proxy, "v3 with cache" | 8.75–11.25 ms | 8 s |
-| Direct `ble_client` | ESP-IDF defaults (12.5–15 ms per ESPHome's source comment) | ESP-IDF default |
+| Direct `ble_client` | not set: ESP-IDF defaults (12.5–15 ms per ESPHome's source comment; may differ by chip) | ESP-IDF default |
 
 - A connect is "without cache" only until one succeeds. bleak-esphome keeps
   the service cache in memory per proxy connection, so an HA restart or a
   proxy reconnect empties it, and a failed connect never fills it. Checked by
-  running the 0.1.9 and 0.1.14 clients through the real HA 2026.12.3 Bluetooth
-  libraries with a simulated proxy and machine: polls after the first success
-  were cached on both versions. An earlier note here said every poll was
+  running the 0.1.9 and 0.1.14 clients through the Bluetooth library versions
+  that HA 2026.12.3 pins, with a simulated proxy and machine: polls after the
+  first success were cached on both. An earlier note here said every poll was
   uncached; that was wrong.
-- The integration cannot choose the interval: the proxy API only allows
-  changing parameters on an open link.
-- ⚠️ unverified hypothesis: this module does not tolerate the 7.5 ms interval.
-  It fits the reporter's link drop ~10.4 s after `Connecting` and the direct
-  `ble_client` working, but the two setups also differ in other ways (poll
-  rate, firmware). Proxy logs of one failed uncached connect and one cached
-  connect would test it.
+- No public API sets the interval before connecting; the proxy only changes
+  parameters on an open link. Settle time, cooldown and poll rate stay under
+  the integration's control.
+- ⚠️ unverified, one open hypothesis among several: the module may connect only
+  unreliably at 7.5 ms.
+  - For: the direct `ble_client`, which does not use that interval, works.
+    That setup also differs in poll rate, firmware and possibly hardware.
+  - Against: a 0.1.9 connect did succeed (~8.7 s for connect plus discovery),
+    and by the cache rules above it was almost certainly uncached.
+  - Neutral: the reporter's link dropped ~10.4 s after `Connecting`. Any lost
+    uncached link would drop at about its 10 s supervision timeout, whatever
+    the cause.
+  - Connecting too soon after the machine powers up remains the other main
+    candidate, and the settle fix for it is not field-tested. Telling them
+    apart needs proxy debug logs (`fast conn params` / `medium conn params`)
+    of several uncached and several cached connects.
 
 This makes a weak link *behave well*; it cannot make a very weak link *fast or
 certain*. Expect polls to succeed intermittently at low RSSI, and time-based
