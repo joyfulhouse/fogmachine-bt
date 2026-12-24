@@ -121,8 +121,9 @@ reliably. ⚠️ unverified: that the settle period alone prevents the timeout.
 That needs a field test.
 
 **Which radio parameters a proxy connect uses (issue #7).** ESPHome picks them
-from the request type before it opens the link (`BLEClientBase::connect()`,
-read in 2025.10.4; same constants in 2026.12.0):
+from the request type before it opens the link. The proxy code is
+`BLEClientBase::connect()` up to 2026.7 and `BluedroidGattClient` in
+`bluetooth_connection/` from 2026.8, with the same values:
 
 | Path | Interval | Supervision timeout |
 |---|---|---|
@@ -137,6 +138,11 @@ read in 2025.10.4; same constants in 2026.12.0):
   that HA 2026.12.3 pins, with a simulated proxy and machine: polls after the
   first success were cached on both. An earlier note here said every poll was
   uncached; that was wrong.
+- From ESPHome 2026.12.0, an uncached connect uses the cached values after two
+  failed-to-establish errors (`0x3e`) in a row at 7.5 ms. The reporter's log
+  matches 2026.10.x by its line numbers, which has no such fallback, and its
+  `0x8` drop does not appear to count as that error. Do not treat 2026.12.0
+  as a fix without a field test.
 - No public API sets the interval before connecting; the proxy only changes
   parameters on an open link. Settle time, cooldown and poll rate stay under
   the integration's control.
@@ -151,8 +157,10 @@ read in 2025.10.4; same constants in 2026.12.0):
     the cause.
   - Connecting too soon after the machine powers up remains the other main
     candidate, and the settle fix for it is not field-tested. Telling them
-    apart needs proxy debug logs (`fast conn params` / `medium conn params`)
-    of several uncached and several cached connects.
+    apart needs proxy logs of several uncached and several cached connects,
+    identified by `Connecting v3 without cache` / `Connecting v3 with cache`.
+    Do not use `medium conn params` for this: from 2026.8 it is logged after
+    discovery on an *uncached* connect.
 
 This makes a weak link *behave well*; it cannot make a very weak link *fast or
 certain*. Expect polls to succeed intermittently at low RSSI, and time-based
